@@ -1,0 +1,80 @@
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 121766f..c767704 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1403,15 +1403,28 @@ PESetGMTTimeOfDay(long secs)
+ 	PESetUTCTimeOfDay(secs, 0);
+ }
+ 
++#if defined(LINUX64)
++extern "C" void linux64_wallclock(uint64_t out[2]);
++#endif
++
+ void
+ PEGetUTCTimeOfDay(clock_sec_t * secs, clock_usec_t * usecs)
+ {
+ 	clock_nsec_t    nsecs = 0;
+ 
++#if defined(LINUX64)
++	/* hosted by xnu.ko: no RTC device; the host's wall clock is UTC */
++	uint64_t        host[2] = { 0, 0 };
++
++	linux64_wallclock(host);
++	*secs = (clock_sec_t)host[0];
++	nsecs = (clock_nsec_t)host[1];
++#else
+ 	*secs = 0;
+ 	if (gIOPlatform) {
+ 		gIOPlatform->getUTCTimeOfDay(secs, &nsecs);
+ 	}
++#endif
+ 
+ 	assert(nsecs < NSEC_PER_SEC);
+ 	*usecs = nsecs / NSEC_PER_USEC;
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index 95553a0..67ce742 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -77,6 +77,20 @@ IOKitInitializeTime( void )
+ 	t.tv_sec = 30;
+ 	t.tv_nsec = 0;
+ 
++#if defined(LINUX64)
++	/*
++	 * Hosted by xnu.ko: no platform driver publishes these, and nothing on the host would. The host is the RTC
++	 * (PEGetUTCTimeOfDay reads its wall clock) and the boot arguments are the NVRAM, so publish both here; the waits
++	 * below then return at once instead of spending 30 s each not finding them.
++	 */
++	IOService * resources = IOService::getResourceService();
++
++	if (resources != nullptr) {
++		resources->publishResource("IORTC", kOSBooleanTrue);
++		resources->publishResource("IONVRAM", kOSBooleanTrue);
++	}
++#endif
++
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IORTC"), &t );
+ #if defined(__i386__) || defined(__x86_64__)
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 6a341f5..11adac0 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -219,6 +219,17 @@ linux64_random(void *buf, unsigned long len)
+ 	linux64_call2(LINUX64_CALL_RANDOM, (unsigned long)buf, len);
+ }
+ 
++/* the host's wall clock (UTC) as {seconds, nanoseconds}: what PEGetUTCTimeOfDay reads (there is no RTC device) */
++void
++linux64_wallclock(uint64_t out[2])
++{
++	out[0] = 0;
++	out[1] = 0;
++	if (linux64_hook != 0) {
++		linux64_call2(LINUX64_CALL_WALLCLOCK, (unsigned long)out, 0);
++	}
++}
++
+ /*
+  * The system disk (kexts/XnuDisk): xnu.ko's file, read and written in Linux context through the kext's bounce buffer.
+  * Its size in bytes (0: none), `length` bytes at `offset` (bytes moved, or a negative errno), and what was written to

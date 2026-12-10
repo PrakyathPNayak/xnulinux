@@ -223,10 +223,9 @@ pointer moved off `TPIDR_EL1`, the host installs XNU's kernel entries into Linux
     as the root (`hfs: mounted xnulinux on device b(1, 1)`).
   - Before `0017` the run ended here: user space was not hosted, and XNU's first user thread crashed in
     `return_from_trap`, so a patch stopped it at `bsd_utaskbootstrap` with a panic that said so.
-  - Open: `IOKitInitializeTime` waits 30 s for an `IORTC` resource and 30 s for `IONVRAM` (x86 only) that nothing
-    publishes yet, so each boot spends a minute there; a platform driver that publishes them is the fix. A burst of about
-    200 `Spurious APIC interrupt (vector 0xFF)` lines in Linux's log, between `ulock_initialize` and XNU's first idle,
-    predates `0014` and is not understood.
+  - The ~200 `Spurious APIC interrupt (vector 0xFF)` lines Linux used to log between `ulock_initialize` and XNU's first
+    idle were XNU's `int $255`: `T_PREEMPT` is vector `0xFF`, which is Linux's spurious vector. `0017`'s preemption-enable
+    paths call `ast_taken_kernel` instead (`LINUX64_PREEMPT_ENABLE_TRAP`), and the test now asserts the lines are gone.
 - `0017`: Ring 3 user threads, hosted. `thread_exception_return` (locore.s) drops the kernel frames to the top of the
   kernel stack and calls `linux64_user_return`, which builds a `linux64_x86_user_req` from the thread's saved state and
   its pmap's user PML4 (`pmap_create` fills the kernel half from Linux's, `fki_x86_user_pml4_sync`) and hands it to FKI's
@@ -245,6 +244,12 @@ pointer moved off `TPIDR_EL1`, the host installs XNU's kernel entries into Linux
     `IOCurrentTaskHasEntitlement` on a NULL `amfi` as soon as user space started.
   - The disk has no real Darwin userland yet, and the hosted x86 system still has no way to reach one: that is what a
     launchd/dyld/libSystem build for x86_64 (PureDarwin's is arm64) would take.
+- `0018`: the hosted clock, and the two resources `IOKitInitializeTime` waits for. Nothing publishes `IORTC` or
+  `IONVRAM` (the second is x86 only), and nothing would on the host, so under `LINUX64` XNU publishes both itself before
+  the waits instead of spending 30 s on each; `PEGetUTCTimeOfDay` takes UTC from the host's wall clock
+  (`LINUX64_CALL_WALLCLOCK`, as the arm64 layer does) instead of the generic platform expert's 0. A boot reaches Ring 3
+  in 0.8 s instead of 60.8 s. The guest's calendar value is not asserted by the test, only that the boot no longer
+  stalls there.
 - The physical map and the other limits of this (the PDPT resync is done in `0011`): it covers only the GiBs the region touches (XNU's maps up to the highest
   address plus 4 GiB for devices); a region above 4 GiB is refused; `NKPT` (500 tables, 2 MiB) is more than the static
   range needs; there is no double map or kext basement.
