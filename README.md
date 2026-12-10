@@ -12,8 +12,9 @@ desktop: loginwindow, WindowServer, Dock, Finder, Safari and Chrome.
 
 An x86_64 port is under way and does not boot macOS yet: on an x86_64 Linux host, `xnu.ko` boots a kernel collection with
 kexts built from source (corecrypto, AMFI, pthread) through `kernel_bootstrap` and BSD's startup, mounts the root, and runs
-its first user thread at Ring 3; there is no Darwin userland for x86 yet, so the VM test's init is a stub. Everything above
-is arm64. Status, build and limits: `docs/x86_64-port.md`.
+Darwin's own userland at Ring 3 -- in the VM test that is PureDarwin's x86_64 root, whose `/sbin/launchd` starts up and
+whose `launchctl` then stops on a syscall the hosted kernel does not serve yet. Nothing of Apple's is involved on x86
+(PureDarwin builds its userland from source). Everything above is arm64. Status, build and limits: `docs/x86_64-port.md`.
 
 ![macOS and Linux userspace side by side](docs/images/macos-and-linux.jpg)
 

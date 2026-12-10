@@ -1,0 +1,55 @@
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 4e1705f..ca82047 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -373,6 +373,8 @@ linux64_pdpt_changed(void)
+ 
+ void linux64_user_pml4_sync(pml4_entry_t *pml4);
+ __attribute__((noreturn)) void linux64_halt(boolean_t reboot);
++static uint32_t linux64_user_traps_logged;
++
+ __attribute__((noreturn)) void linux64_user_return(void);
+ 
+ /* Copy Linux's upper-half PML4 entries (256..511) into a freshly created user pmap's PML4. */
+@@ -519,6 +521,21 @@ enter_user:
+ 
+ 		linux64_timer_poll();
+ 
++		/*
++		 * User-side faults and exceptions in the log, at least the first ones: when a userland dies at startup this pc and
++		 * address are the only trace there is (the hosted system has no debugger).
++		 */
++		if (__improbable((req.stop_kind == LINUX64_STOP_PAGEFAULT || req.stop_kind == LINUX64_STOP_EXCEPTION) &&
++		    linux64_user_traps_logged < 64)) {
++			linux64_user_traps_logged++;
++			kprintf("linux64: user %s, trap %u, err 0x%llx, cr2 0x%llx, rip 0x%llx, rsp 0x%llx, rbp 0x%llx\n",
++			    req.stop_kind == LINUX64_STOP_PAGEFAULT ? "page fault" : "exception",
++			    (unsigned)(req.stop_kind == LINUX64_STOP_PAGEFAULT ? T_PAGE_FAULT : req.trapno),
++			    (unsigned long long)req.error_code, (unsigned long long)req.cr2,
++			    (unsigned long long)req.rip, (unsigned long long)req.rsp,
++			    (unsigned long long)req.rbp);
++		}
++
+ 		switch (req.stop_kind) {
+ 		case LINUX64_STOP_INTERRUPT:
+ 			check_pfz = true;
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+index 2e9bc68..16b6368 100644
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -1189,7 +1189,14 @@ pmap_lowmem_finalize(void)
+ 	 * the KPTphys[] array that was allocated in Idle_PTs_init(), so we can free
+ 	 * it using that address.
+ 	 */
+-	pmap_free_early_PT(released_PT_ppn, released_PT_cnt);
++	/*
++	 * Idle_PTs_release() hands back nothing when the range it looks at was mapped with large pages from the start, which
++	 * a Mac's firmware-assisted layout does not do but a hosted boot can; there is then nothing to release, and
++	 * pmap_free_early_PT() would fail its first assertion on the (0, 0) it is given.
++	 */
++	if (released_PT_cnt != 0) {
++		pmap_free_early_PT(released_PT_ppn, released_PT_cnt);
++	}
+ 
+ 	/*
+ 	 * If text and data are both 2MB-aligned,

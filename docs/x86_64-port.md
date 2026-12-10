@@ -256,6 +256,25 @@ pointer moved off `TPIDR_EL1`, the host installs XNU's kernel entries into Linux
   limit) and the DRAM wherever it lands (`ram_mb`), and XNU's memory map, physical map and `copyio`'s usable-page test
   cover both. In the VM (`GUEST_MB=6144 KARGS=mem=3072M FKI_ARGS="carve_base=0x100000000 carve_mb=2048" XNU_RAM_MB=1024`,
   `run-vm.sh`) XNU boots with its memory at 4 GiB, wires pages there and runs its first user thread.
+- Real userland: PureDarwin's x86_64 root. Its release target is x86_64, so `release.minimal`'s image
+  (`puredarwin-minimal-<ver>-x86_64.img.zst`, hydra.lab004.dev) has a real Darwin userland: an x86_64 `/sbin/launchd`,
+  `/usr/lib/dyld`, `libSystem` and a shell. `scripts/puredarwin-root.sh` reads the image's `Darwin ext4 Root` partition
+  unchanged, `scripts/mk-puredarwin-disk.sh` writes that root onto a journaled HFS+ disk, and `run-vm.sh` takes the disk
+  with `DISK=` (and `RUN_SECONDS=`, since a real system never returns from `insmod`; the run is judged by what the guest
+  did). In the VM the kernel mounts it (`hfs: mounted PureDarwin`), starts `/sbin/launchd`, which prints
+  `launchd[1] has started up`, and `launchd` spawns `launchctl`, which dies with `Bad system call: 12` (SIGSYS, an
+  unimplemented syscall). That is the next wall; with it, PureDarwin's own boot continues.
+- What a hosted macOS userland needed of the machine state, found on the way to `launchd`: **CR4.UMIP must be clear for
+  the run**. `libSystem`'s malloc finds the CPU with `sidt` (`__malloc_cpu_number` reads the IDT base), and `SIDT` at CPL 3
+  raises #GP when UMIP is set, which Linux sets. `fki_x86_user_run()` clears UMIP with a raw `mov %cr4` (Linux's
+  `cr4_pinned_bits` would put it back) and restores Linux's CR4 when the run stops; without it `launchd` dies at that
+  instruction, as a user #GP in the log shows. Booting the guest with `clearcpuid=umip` was how this was pinned down.
+- `0020`: user traps in the log, and an early-PT release that can be empty. A userland that dies leaves its pc, address
+  and registers in the log (`linux64: user page fault|exception, trap .., err .., cr2 .., rip .., rsp .., rbp ..`, the
+  first 64), which is the only trace a hosted system has of one. Separately, `Idle_PTs_release()` hands back nothing when
+  the range it inspects was mapped with large pages from the start -- a Mac's firmware-assisted layout never does, a
+  hosted boot sometimes does -- and `pmap_free_early_PT(0, 0)` then failed its first assertion, killing the boot at
+  random; the release is now skipped when there is nothing to release.
 - The other limits of this (the PDPT resync is done in `0011`): the physical map covers the GiBs these two regions touch,
   not every GiB of a memory map a later driver might add; `NKPT` (500 tables, 2 MiB) is more than the static range needs;
   PCID is off; `pv_head_table` and `vm_page_array` are sized by the span up to the highest address (as on a Mac), so a

@@ -828,6 +828,14 @@ int fki_x86_user_pml4_sync(fki_u64 *pml4)
 }
 EXPORT_SYMBOL(fki_x86_user_pml4_sync);
 
+#define FKI_CR4_UMIP (1UL << 11)	/* CR4.UMIP, User-Mode Instruction Prevention; the headers do not ship it */
+
+/* Written raw: Linux's cr4_pinned_bits puts a pinned bit back on native_write_cr4(). */
+static inline void fki_write_cr4_raw(unsigned long v)
+{
+	asm volatile("movq %0, %%cr4" : : "r"(v) : "memory");
+}
+
 int fki_x86_user_run(fki_u64 cr3, struct fki_x86_user_regs *regs, struct fki_x86_user_stop *stop)
 {
 	struct fki_x86_tramp_ctx ctx;
@@ -894,6 +902,8 @@ int fki_x86_user_run(fki_u64 cr3, struct fki_x86_user_regs *regs, struct fki_x86
 	if (err)
 		return err;
 
+	unsigned long host_cr4;
+
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.regs = *regs;
 	ctx.regs.rflags = (regs->rflags & (X86_EFLAGS_CF | X86_EFLAGS_PF | X86_EFLAGS_AF |
@@ -920,7 +930,18 @@ int fki_x86_user_run(fki_u64 cr3, struct fki_x86_user_regs *regs, struct fki_x86
 	ctx.user_idt.base = (u64)(unsigned long)fki_user_idt;
 	ctx.idt_table_va = (u64)(unsigned long)p_idt_table;
 
+	/*
+	 * macOS runs with UMIP clear, and its libSystem depends on it: malloc's __malloc_cpu_number reads the IDT base with
+	 * SIDT to find the CPU, and at CPL 3 that instruction takes #GP when UMIP is set, which Linux sets. The foreign
+	 * system gets the machine state its userland expects, and Linux's CR4 goes back exactly as it was -- pin, UMIP and
+	 * all -- when the run stops.
+	 */
+	host_cr4 = native_read_cr4();
+	fki_write_cr4_raw(host_cr4 & ~FKI_CR4_UMIP);
+
 	fki_x86_user_enter_asm(&ctx);
+
+	fki_write_cr4_raw(host_cr4);
 
 	*regs = ctx.regs;
 	stop->kind = ctx.stop_kind;
