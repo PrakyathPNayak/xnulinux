@@ -511,7 +511,8 @@ static void *fki_carve_map(void)
 	return va;
 }
 
-int fki_contig_alloc(unsigned long size, struct fki_region *r)
+static int
+fki_contig_alloc_do(unsigned long size, fki_u64 limit, struct fki_region *r)
 {
 	unsigned long n = 1;
 	struct page *pg;
@@ -519,7 +520,8 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 
 	if (err)
 		return err;
-	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (SZ_2M - 1))) {
+	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (SZ_2M - 1)) &&
+	    (!limit || (fki_u64)carve_base + ALIGN(size, SZ_2M) <= limit)) {
 		unsigned long clen = ALIGN(size, SZ_2M);
 		void *va;
 
@@ -541,7 +543,8 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		}
 		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
 	}
-	if (resv_pg && !resv_used && ALIGN(size, SZ_2M) >> PAGE_SHIFT <= resv_cnt) {
+	if (resv_pg && !resv_used && ALIGN(size, SZ_2M) >> PAGE_SHIFT <= resv_cnt &&
+	    (!limit || (fki_u64)PFN_PHYS(page_to_pfn(resv_pg)) + ALIGN(size, SZ_2M) <= limit)) {
 		resv_used = true;
 		r->va = page_address(resv_pg);
 		r->size = ALIGN(size, SZ_2M);
@@ -553,6 +556,10 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
 		unsigned long cnt = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
 		pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
+		if (pg && limit && (fki_u64)PFN_PHYS(page_to_pfn(pg)) + (cnt << PAGE_SHIFT) > limit) {
+			p_cma_release(*p_cma_area, pg, cnt);	/* not where it is allowed to be */
+			pg = NULL;
+		}
 		if (pg) {
 			r->va = page_address(pg);
 			memset(r->va, 0, cnt << PAGE_SHIFT);
@@ -569,6 +576,11 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	pg = p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL);
 	if (!pg)
 		return -ENOMEM;
+	if (limit && (fki_u64)PFN_PHYS(page_to_pfn(pg)) + (n << PAGE_SHIFT) > limit) {
+		if (p_free_contig)
+			p_free_contig(page_to_pfn(pg), n);
+		return -ERANGE;
+	}
 	r->va = page_address(pg);
 	memset(r->va, 0, n << PAGE_SHIFT);
 	r->pa = PFN_PHYS(page_to_pfn(pg));
@@ -576,7 +588,18 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	r->handle = pg;
 	return 0;
 }
+
+int fki_contig_alloc(unsigned long size, struct fki_region *r)
+{
+	return fki_contig_alloc_do(size, 0, r);
+}
 EXPORT_SYMBOL(fki_contig_alloc);
+
+int fki_contig_alloc_max(unsigned long size, fki_u64 limit, struct fki_region *r)
+{
+	return fki_contig_alloc_do(size, limit, r);
+}
+EXPORT_SYMBOL(fki_contig_alloc_max);
 
 void fki_contig_free(struct fki_region *r)
 {

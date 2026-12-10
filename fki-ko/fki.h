@@ -107,6 +107,11 @@ int fki_random_wait(void);
  * the hardware walks). va is a kernel linear-map address (RW, not executable). size rounds up to a power of two.
  */
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
+/*
+ * The same, but only a region that ends below `limit` (a physical address): x86's boot data is named by XNU's boot_args
+ * with 32-bit physical addresses, so it must lie below 4 GiB, while the memory XNU manages may be anywhere.
+ */
+int fki_contig_alloc_max(unsigned long size, fki_u64 limit, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
  * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. A foreign kernel may

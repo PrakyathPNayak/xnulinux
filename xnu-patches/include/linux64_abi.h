@@ -252,7 +252,8 @@ struct linux64_chan_req {
  */
 struct linux64_x86_boot {
 	__UINT64_TYPE__ image_pa, image_size;	/* the kernel's text to the end of its data (boot_args kaddr, ksize) */
-	__UINT64_TYPE__ mem_base, mem_size;	/* the memory XNU may use: what follows the boot data */
+	__UINT64_TYPE__ mem_base, mem_size;	/* the memory XNU may use: what follows the boot data in the image's region */
+	__UINT64_TYPE__ dram_pa, dram_size;	/* XNU's memory apart from the image's region (0: none); its physical map covers both */
 	__UINT64_TYPE__ dt_pa, dt_len;		/* the device tree */
 	__UINT64_TYPE__ phys_base;		/* the real physical address of what XNU's window shows at offset 0 (the region's start) */
 	__UINT64_TYPE__ tsc_hz;			/* the time stamp counter's frequency: what tsc_init would work out from the hardware */

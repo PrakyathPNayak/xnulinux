@@ -135,6 +135,7 @@ static struct xnu_image img;
 static struct fki_pac_keys xnu_user_keys;	/* separate PAC key domain for EL0 user contexts */
 #endif
 static struct fki_region l2page;
+static struct fki_region xnu_dram;	/* x86_64: XNU's memory, apart from the image and boot data (below 4 GiB) */
 static unsigned long long *window_slot, *window_l1;
 static unsigned char window_owned[512];
 static u64_t diag_va[6];
@@ -2428,11 +2429,17 @@ static int enter_x86_init(void)
 	if (a.err) { logs("xnu: device tree does not fit"); return -22; }
 	xb->image_pa = image_off; xb->image_size = image_size;
 	xb->mem_base = mem_base; xb->mem_size = img.region.size - mem_base;
+	xb->dram_pa = xnu_dram.pa; xb->dram_size = xnu_dram.size;
 	xb->dt_pa = off_dt; xb->dt_len = adt_size(&a);
 	xb->tsc_hz = fki_counter_frequency();
 	xb->phys_base = img.region.pa;
-	if (img.region.pa + img.region.size > (1ULL << 32)) {	/* boot_args' address fields (the memory map, the device tree) are 32 bits */
-		logkv("xnu: the region is above 4 GiB, which XNU's boot_args cannot name; it is at", img.region.pa);
+	/*
+	 * XNU's boot_args names the image, the device tree and the memory map with 32-bit physical addresses, but the memory
+	 * map's own entries are 64-bit: the region may extend above 4 GiB as long as what those fields name does not. The
+	 * memory map lives in the image (static data), so image and boot data together are the whole low requirement.
+	 */
+	if (img.region.pa + off_dt + 0x40000 > (1ULL << 32)) {
+		logkv("xnu: the image and boot data must be below 4 GiB (boot_args names them with 32 bits); the region is at", img.region.pa);
 		return -12;
 	}
 	{	/* debug=0x8, DB_KPRT: kprintf output goes to XNU's "serial" (the host's log) */
@@ -2714,11 +2721,26 @@ static int run_m2b(void)
 	u64_t image_size = img.vmhigh - img.vmlow;
 	if (img.vmlow < XNU_LINK_MIN) { logs("xnu: unexpected link address"); return -22; }
 	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
+#if defined(__aarch64__)
 	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + ((u64_t)ram_mb << 20);
 	int err = fki_contig_alloc(want, &img.region);
 	if (err) { logkv("xnu: contiguous allocation failed, err", (u64_t)err); return err; }
-	logkv("xnu: contiguous DRAM at phys", img.region.pa);
-	logkv("xnu: contiguous DRAM size", img.region.size);
+#else
+	/*
+	 * x86_64: XNU's boot_args names the image, the boot data and the memory map with 32-bit physical addresses, so
+	 * they stay below 4 GiB; the memory XNU manages is a region of its own, which may be anywhere (the physical map
+	 * XNU builds covers both, and the memory map's entries are 64 bits).
+	 */
+	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + (128ULL << 20);
+	int err = fki_contig_alloc_max(want, 1ULL << 32, &img.region);
+	if (err) { logkv("xnu: no contiguous memory below 4 GiB for the image and boot data, err", (u64_t)err); return err; }
+	err = fki_contig_alloc((u64_t)ram_mb << 20, &xnu_dram);
+	if (err) { logkv("xnu: no contiguous region for XNU's memory, err", (u64_t)err); return err; }
+	logkv("xnu: XNU memory at phys", xnu_dram.pa);
+	logkv("xnu: XNU memory size", xnu_dram.size);
+#endif
+	logkv("xnu: image and boot data at phys", img.region.pa);
+	logkv("xnu: image and boot data size", img.region.size);
 	if (img.region.pa & 0x1fffff) { logs("xnu: region not 2 MiB aligned"); return -22; }
 
 	err = fki_contig_alloc(4096, &l2page);
@@ -2840,6 +2862,7 @@ static void xnu_cleanup(void)
 			if (img.region.va) fki_kmem_free(&img.region);
 		} else {
 			if (img.region.va) fki_contig_free(&img.region);
+			if (xnu_dram.va) fki_contig_free(&xnu_dram);
 			if (l2page.va) fki_contig_free(&l2page);
 		}
 	} else if (img.region.va) {
@@ -2847,6 +2870,8 @@ static void xnu_cleanup(void)
 	}
 	img.region.va = 0;
 	img.region.handle = 0;
+	xnu_dram.va = 0;
+	xnu_dram.handle = 0;
 	l2page.va = 0;
 	l2page.handle = 0;
 	if (blob) { fki_blob_put(blob); blob = 0; }

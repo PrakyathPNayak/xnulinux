@@ -1,0 +1,142 @@
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_abi.h b/EXTERNAL_HEADERS/linux64/linux64_abi.h
+index f235ddf..641bc00 100644
+--- a/EXTERNAL_HEADERS/linux64/linux64_abi.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_abi.h
+@@ -252,7 +252,8 @@ struct linux64_chan_req {
+  */
+ struct linux64_x86_boot {
+ 	__UINT64_TYPE__ image_pa, image_size;	/* the kernel's text to the end of its data (boot_args kaddr, ksize) */
+-	__UINT64_TYPE__ mem_base, mem_size;	/* the memory XNU may use: what follows the boot data */
++	__UINT64_TYPE__ mem_base, mem_size;	/* the memory XNU may use: what follows the boot data in the image's region */
++	__UINT64_TYPE__ dram_pa, dram_size;	/* XNU's memory apart from the image's region (0: none); its physical map covers both */
+ 	__UINT64_TYPE__ dt_pa, dt_len;		/* the device tree */
+ 	__UINT64_TYPE__ phys_base;		/* the real physical address of what XNU's window shows at offset 0 (the region's start) */
+ 	__UINT64_TYPE__ tsc_hz;			/* the time stamp counter's frequency: what tsc_init would work out from the hardware */
+diff --git a/osfmk/x86_64/copyio.c b/osfmk/x86_64/copyio.c
+index c16ff97..9db2245 100644
+--- a/osfmk/x86_64/copyio.c
++++ b/osfmk/x86_64/copyio.c
+@@ -103,7 +103,7 @@ extern int _copyout_atomic64(const uint64_t *u64, char *src);
+ #define COPYOUTATOMIC64 8       /* from user virtual to kernel virtual */
+ 
+ #if defined(LINUX64)
+-extern uint64_t linux64_phys_end;
++extern int linux64_pa_usable(uint64_t pa);
+ 
+ /*
+  * Hosted by xnu.ko: XNU's kernel CR3 is Linux's and never maps Ring 3 addresses. Copy to/from user space by
+@@ -155,8 +155,7 @@ linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
+ 			avail = (uint64_t)PAGE_SIZE - off;
+ 		}
+ 
+-		if (pa < (linux64_phys_base & ~(uint64_t)PDMASK) || pa >= linux64_phys_end ||
+-		    pa > (UINT64_MAX - physmap_base) || (pa + physmap_base) >= physmap_max) {
++		if (!linux64_pa_usable(pa) || pa > (UINT64_MAX - physmap_base) || (pa + physmap_base) >= physmap_max) {
+ 			PMAP_UNLOCK_SHARED(pmap);
+ 			return EFAULT;
+ 		}
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 11adac0..4e1705f 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -609,9 +609,21 @@ linux64_percpu_check(void)
+  * what XNU takes is shown by looking up "/chosen" in it.
+  */
+ static boot_args linux64_boot_args;
+-static EfiMemoryRange linux64_memmap[1];
++static EfiMemoryRange linux64_memmap[2];
+ uint64_t linux64_phys_base;
+ uint64_t linux64_phys_end;
++static uint64_t linux64_low_end;		/* the end of the image region's usable tail */
++static uint64_t linux64_dram_pa, linux64_dram_size;	/* XNU's memory apart from the image region (may be above 4 GiB) */
++
++/* Is this a physical page XNU owns (and its physical map covers)? The image region's tail and the DRAM region are */
++int
++linux64_pa_usable(uint64_t pa)
++{
++	if (pa >= linux64_phys_base && pa < linux64_low_end) {
++		return 1;
++	}
++	return linux64_dram_size != 0 && pa >= linux64_dram_pa && pa < linux64_dram_pa + linux64_dram_size;
++}
+ extern const char version[];
+ uint64_t linux64_tsc_hz;
+ 
+@@ -633,7 +645,7 @@ linux64_platform_check(const struct linux64_x86_boot *b)
+ 	ba->ksize = (uint32_t)b->image_size;
+ 	ba->deviceTreeP = (uint32_t)(b->phys_base + b->dt_pa);
+ 	ba->deviceTreeLength = (uint32_t)b->dt_len;
+-	ba->PhysicalMemorySize = b->mem_size;
++	ba->PhysicalMemorySize = b->mem_size + b->dram_size;
+ 	linux64_tsc_hz = b->tsc_hz;
+ 	say_kv("boot_args: kernel at", ba->kaddr);
+ 	say_kv("boot_args: device tree at", ba->deviceTreeP);
+@@ -695,8 +707,14 @@ linux64_alloc_pages(int npages)
+ static void
+ linux64_idle_pts_init(const struct linux64_x86_boot *b)
+ {
+-	uint64_t region_pa = b->phys_base, region_end = b->phys_base + b->mem_base + b->mem_size;
++	uint64_t region_pa = b->phys_base, low_end = b->phys_base + b->mem_base + b->mem_size;
++	uint64_t dram_pa = b->dram_pa, dram_end = b->dram_pa + b->dram_size;
++	uint64_t region_end = dram_end > low_end ? dram_end : low_end;
++
+ 	linux64_phys_end = region_end;
++	linux64_low_end = low_end;
++	linux64_dram_pa = dram_pa;
++	linux64_dram_size = b->dram_size;
+ 	uint64_t g, first_g = region_pa >> PDPTSHIFT, last_g = (region_end - 1) >> PDPTSHIFT;
+ 
+ 	/* as Idle_PTs_init: the first call sets up the early random generator, which zalloc and others read from later on */
+@@ -713,7 +731,10 @@ linux64_idle_pts_init(const struct linux64_x86_boot *b)
+ 		uint64_t pa = g << PDPTSHIFT, end = (g + 1) << PDPTSHIFT;
+ 
+ 		for (unsigned i = 0; i < NPDPG; i++, pa += NBPD) {
+-			if (pa < (region_pa & ~(NBPD - 1)) || pa >= region_end || pa >= end) {
++			boolean_t in_low = (pa >= region_pa && pa < low_end);
++			boolean_t in_dram = (b->dram_size != 0 && pa >= dram_pa && pa < dram_end);
++
++			if ((!in_low && !in_dram) || pa >= end) {
+ 				continue;
+ 			}
+ 			pd[i] = pa | INTEL_PTE_PS | INTEL_PTE_VALID | INTEL_PTE_NX | INTEL_PTE_WRITE;
+@@ -740,18 +761,35 @@ linux64_idle_pts_init(const struct linux64_x86_boot *b)
+ 	physmap_max = physmap_base + ((last_g + 1) << PDPTSHIFT);
+ 	first_avail = (uint64_t)ID_MAP_VTOP(physfree);
+ 
+-	/* the memory XNU may use: what follows the tables, as the one region of an EFI memory map */
+-	linux64_memmap[0].Type = kEfiConventionalMemory;
+-	linux64_memmap[0].PhysicalStart = first_avail;
+-	linux64_memmap[0].NumberOfPages = (region_end - first_avail) >> PAGE_SHIFT;
++	/*
++	 * The memory XNU may use, as an EFI memory map: what follows the tables in the image region, and the DRAM region
++	 * wherever it is (its entries are 64-bit, so it may lie above 4 GiB, where boot_args' own fields cannot reach).
++	 */
++	int n = 0;
++	linux64_memmap[n].Type = kEfiConventionalMemory;
++	linux64_memmap[n].PhysicalStart = first_avail;
++	linux64_memmap[n].NumberOfPages = (low_end - first_avail) >> PAGE_SHIFT;
++	if (linux64_memmap[n].NumberOfPages) {
++		n++;
++	}
++	if (dram_end > dram_pa) {
++		linux64_memmap[n].Type = kEfiConventionalMemory;
++		linux64_memmap[n].PhysicalStart = dram_pa;
++		linux64_memmap[n].NumberOfPages = (dram_end - dram_pa) >> PAGE_SHIFT;
++		n++;
++	}
+ 	linux64_boot_args.MemoryMap = (uint32_t)((uintptr_t)linux64_memmap - VM_MIN_KERNEL_ADDRESS + region_pa);
+-	linux64_boot_args.MemoryMapSize = sizeof(linux64_memmap);
++	linux64_boot_args.MemoryMapSize = (uint32_t)(n * sizeof(EfiMemoryRange));
+ 	linux64_boot_args.MemoryMapDescriptorSize = sizeof(EfiMemoryRange);
+ 	linux64_boot_args.MemoryMapDescriptorVersion = 1;
+ 
+ 	say_kv("page tables: PML4 at (real)", (unsigned long)ID_MAP_VTOP(IdlePML4));
+ 	say_kv("page tables: first free memory (real)", first_avail);
+ 	say_kv("physical map base", physmap_base);
++	say_kv("memory: usable from (real)", first_avail);
++	say_kv("memory: usable up to (real)", low_end);
++	say_kv("memory: DRAM from (real)", dram_pa);
++	say_kv("memory: DRAM up to (real), 0 when none", dram_end);
+ }
+ 
+ 

@@ -689,6 +689,8 @@ EXPORT_SYMBOL(fki_utcb_fpu_read);
 int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len) { return -EOPNOTSUPP; }
 EXPORT_SYMBOL(fki_utcb_fpu_write);
 
+int fki_contig_alloc_max(unsigned long size, fki_u64 limit, struct fki_region *r) { (void)size; (void)limit; (void)r; return -EOPNOTSUPP; }
+EXPORT_SYMBOL(fki_contig_alloc_max);
 int fki_x86_user_pml4_sync(fki_u64 *pml4) { return -EOPNOTSUPP; }
 EXPORT_SYMBOL(fki_x86_user_pml4_sync);
 int fki_x86_user_run(fki_u64 cr3, struct fki_x86_user_regs *regs, struct fki_x86_user_stop *stop) { return -EOPNOTSUPP; }

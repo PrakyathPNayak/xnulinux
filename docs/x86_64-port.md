@@ -135,8 +135,8 @@ pointer moved off `TPIDR_EL1`, the host installs XNU's kernel entries into Linux
   its message to the host and ends the run (`linux64_report_panic`; before this XNU's debugger trap took the host down
   with an `int3`). The boot data has an EFI-style memory map of the region.
 - `0010`: XNU's own kernel page tables, under Linux's. This is the design written above, now running. `xnu.ko` gives the
-  entry the region's real base (`phys_base`; a region above 4 GiB is refused for now, as `boot_args` addresses are 32
-  bits). `ID_MAP_VTOP` and `ml_static_ptovirt` use it. A hosted `Idle_PTs_init` (`linux64_idle_pts_init`) builds a PML4, a
+  entry the image region's real base (`phys_base`; `0019` later makes XNU's memory a region of its own, which may lie
+  above 4 GiB). `ID_MAP_VTOP` and `ml_static_ptovirt` use it. A hosted `Idle_PTs_init` (`linux64_idle_pts_init`) builds a PML4, a
   PDPT, four PDs and 500 page tables in the boot memory: the static range by 4K pages over the region, and a physical map
   from PDPT slot 256 in 2 MiB pages, for the GiBs the region touches. `LINUX64_CALL_KERNEL_TABLES` (the arm64 call, now
   also x86_64's) hands the PDPT to the host, which installs its entries below Linux's 510 and 511 into the PDPT Linux's
@@ -250,9 +250,16 @@ pointer moved off `TPIDR_EL1`, the host installs XNU's kernel entries into Linux
   (`LINUX64_CALL_WALLCLOCK`, as the arm64 layer does) instead of the generic platform expert's 0. A boot reaches Ring 3
   in 0.8 s instead of 60.8 s. The guest's calendar value is not asserted by the test, only that the boot no longer
   stalls there.
-- The physical map and the other limits of this (the PDPT resync is done in `0011`): it covers only the GiBs the region touches (XNU's maps up to the highest
-  address plus 4 GiB for devices); a region above 4 GiB is refused; `NKPT` (500 tables, 2 MiB) is more than the static
-  range needs; there is no double map or kext basement.
+- `0019`: XNU's memory apart from the image. `boot_args` names the image, the boot data and the memory map with 32-bit
+  physical addresses, but the memory map's entries are 64-bit and the memory XNU manages need not be where its image is:
+  `xnu.ko` allocates the image and boot data below 4 GiB (FKI's `fki_contig_alloc_max`, a region that must end below a
+  limit) and the DRAM wherever it lands (`ram_mb`), and XNU's memory map, physical map and `copyio`'s usable-page test
+  cover both. In the VM (`GUEST_MB=6144 KARGS=mem=3072M FKI_ARGS="carve_base=0x100000000 carve_mb=2048" XNU_RAM_MB=1024`,
+  `run-vm.sh`) XNU boots with its memory at 4 GiB, wires pages there and runs its first user thread.
+- The other limits of this (the PDPT resync is done in `0011`): the physical map covers the GiBs these two regions touch,
+  not every GiB of a memory map a later driver might add; `NKPT` (500 tables, 2 MiB) is more than the static range needs;
+  PCID is off; `pv_head_table` and `vm_page_array` are sized by the span up to the highest address (as on a Mac), so a
+  small DRAM far from 0 costs memory; there is no double map or kext basement.
 - Not yet run: `vstart` and `i386_init` themselves. They load the IDT, CR3, GDT, TSS and `%gs`, set `IA32_GS_BASE`
   (which would end Linux's per-CPU access on that CPU at once), overwrite the syscall MSRs and drive Linux's UART, so the
   hosted entry grows its own `vstart` one step at a time instead.
