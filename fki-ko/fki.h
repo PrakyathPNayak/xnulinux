@@ -63,6 +63,21 @@ struct fki_utcb_stop {
 	fki_u64 fault_addr, fault_ip, esr;
 };
 
+/* x86_64 Ring 3 register state and stop info (native Ring-0 x86_64 hosts). */
+struct fki_x86_user_regs {
+	fki_u64 rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp;
+	fki_u64 r8, r9, r10, r11, r12, r13, r14, r15;
+	fki_u64 rip, rflags;
+	fki_u64 fs_base, gs_base;
+};
+
+struct fki_x86_user_stop {
+	int kind;		/* FKI_STOP_* */
+	unsigned int trapno;	/* hardware vector (0..255), 0 for SYSCALL */
+	fki_u64 error_code;	/* hardware error code (0 if none) */
+	fki_u64 cr2;		/* faulting address on #PF */
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -141,6 +156,12 @@ int fki_utcb_resume(void *utcb, struct fki_utcb_regs *regs, struct fki_utcb_stop
 int fki_utcb_sync_regs(void *utcb, struct fki_utcb_regs *regs);
 int fki_utcb_fpu_read(void *utcb, void *buf, unsigned long len);
 int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len);
+/*
+ * Native Ring-0 x86_64 user execution: sync Linux's upper PML4 slots [256..511] into a user PML4,
+ * and run one Ring 3 slice under cr3 until a syscall, page fault, exception, or host IRQ.
+ */
+int fki_x86_user_pml4_sync(fki_u64 *pml4);
+int fki_x86_user_run(fki_u64 cr3, struct fki_x86_user_regs *regs, struct fki_x86_user_stop *stop);
 /*
  * Called from inside fki_enter() (preemption and IRQs off): let Linux run (IRQs and preemption on)
  * until the counter reaches deadline or max_ns pass, or fki_kick_cpu() is called for this CPU, then return with them off

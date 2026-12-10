@@ -43,6 +43,8 @@ enum linux64_call {
 	LINUX64_CALL_ICACHE_FLUSH   = 229,	/* EL0 host: a1 = va, a2 = size: cross-CPU icache flush */
 	LINUX64_CALL_USER_PAC_OP    = 230,	/* EL0 host: a1 = struct linux64_user_pac_req: user JOP key sign/auth */
 	LINUX64_CALL_UTCB_RUN       = 231,	/* EL0 host: run user context */
+	LINUX64_CALL_X86_USER_PML4_SYNC = 240,	/* x86_64: a1 = user PML4 VA, a2 = optional int64 result */
+	LINUX64_CALL_X86_USER_RUN       = 241,	/* x86_64: a1 = struct linux64_x86_user_req */
 	LINUX64_CALL_IDLE           = 810,	/* a1 = nanoseconds to XNU's next timer (0: one is due), a2 = this CPU's pending-IPI word
 					 * (the host does not sleep while it is set); the host runs Linux meanwhile */
 	LINUX64_CALL_PREEMPTED      = 811,	/* a host interrupt is pending: let Linux handle it; a1 = 1 from the kernel, 0 from EL0 */
@@ -139,6 +141,20 @@ struct linux64_utcb_req {
 	__UINT32_TYPE__ fpu_dirty;
 	__INT32_TYPE__ stop_kind;
 	__UINT64_TYPE__ fault_addr, fault_ip, esr;
+	__INT64_TYPE__ result;
+};
+
+/* x86_64 Ring 3 user execution request (LINUX64_CALL_X86_USER_RUN). */
+struct linux64_x86_user_req {
+	__UINT64_TYPE__ cr3;
+	__UINT64_TYPE__ rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp;
+	__UINT64_TYPE__ r8, r9, r10, r11, r12, r13, r14, r15;
+	__UINT64_TYPE__ rip, rflags;
+	__UINT64_TYPE__ fs_base, gs_base;
+	__INT32_TYPE__ stop_kind;
+	__UINT32_TYPE__ trapno;
+	__UINT64_TYPE__ error_code;
+	__UINT64_TYPE__ cr2;
 	__INT64_TYPE__ result;
 };
 

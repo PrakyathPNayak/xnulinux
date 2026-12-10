@@ -30,6 +30,7 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include "fki_x86_user.h"
 #include <linux/delay.h>
 #include <linux/efi.h>
 #include <linux/gfp.h>
@@ -46,11 +47,13 @@
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
+#include <asm/desc.h>
 #include <asm/fpu/api.h>
 #include <asm/io.h>
 #include <asm/msr.h>
 #include <asm/page.h>
 #include <asm/pgtable.h>
+#include <asm/processor-flags.h>
 #include <asm/tlbflush.h>
 #include <asm/ptrace.h>
 
@@ -85,6 +88,7 @@ static unsigned long p_stext, p_end;
 static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is the carve-out RAM at all */
 static unsigned int *p_tsc_khz;			/* TSC ticks per millisecond */
 static bool fki_tsc_ok;
+static const gate_desc *p_idt_table;
 
 static int fki_resolve(void)
 {
@@ -113,6 +117,7 @@ static int fki_resolve(void)
 	p_efi_mem_type = (void *)lookup("efi_mem_type");
 	p_tsc_khz = (unsigned int *)lookup("tsc_khz");
 	fki_tsc_ok = p_tsc_khz && *p_tsc_khz;
+	p_idt_table = (const gate_desc *)lookup("idt_table");
 	return p_set_memory_x && p_set_memory_nx ? 0 : -ENOENT;
 }
 
@@ -748,12 +753,169 @@ EXPORT_SYMBOL(fki_utcb_fpu_read);
 int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len) { return -EOPNOTSUPP; }
 EXPORT_SYMBOL(fki_utcb_fpu_write);
 
+/* ---- native Ring-0 x86_64 user execution ---- */
+
+static gate_desc fki_user_idt[256] __aligned(PAGE_SIZE);
+static bool fki_user_idt_ready;
+
+static int fki_user_idt_init(void)
+{
+	unsigned int v;
+
+	if (fki_user_idt_ready)
+		return 0;
+	if (!p_idt_table && fki_resolve())
+		return -ENOENT;
+	if (!p_idt_table)
+		return -ENOENT;
+	for (v = 0; v < 256; v++) {
+		if (v == 2 || v == 8 || v == 18) {
+			/* NMI, #DF, #MC stay on Linux's IST handlers directly */
+			fki_user_idt[v] = p_idt_table[v];
+		} else {
+			unsigned long stub = (unsigned long)(fki_user_idt_stubs + v * 16);
+			unsigned int dpl = (v == 3 || v == 4 || v == 0x80) ? 3 : 0;
+
+			pack_gate(&fki_user_idt[v], GATE_INTERRUPT, stub, dpl, 0, __KERNEL_CS);
+		}
+	}
+	smp_wmb();
+	fki_user_idt_ready = true;
+	return 0;
+}
+
+static bool fki_x86_canonical(fki_u64 addr)
+{
+	int shift = 64 - boot_cpu_data.x86_virt_bits;
+
+	return (((s64)addr << shift) >> shift) == (s64)addr;
+}
+
+int fki_x86_user_pml4_sync(fki_u64 *pml4)
+{
+	pgd_t *k_pml4;
+	int i;
+
+	if (!pml4 || ((unsigned long)pml4 & ~PAGE_MASK))
+		return -EINVAL;
+	k_pml4 = (pgd_t *)__va(read_cr3_pa());
+	for (i = 256; i < 512; i++)
+		WRITE_ONCE(pml4[i], (fki_u64)pgd_val(k_pml4[i]));
+	return 0;
+}
+EXPORT_SYMBOL(fki_x86_user_pml4_sync);
+
+int fki_x86_user_run(fki_u64 cr3, struct fki_x86_user_regs *regs, struct fki_x86_user_stop *stop)
+{
+	struct fki_x86_tramp_ctx ctx;
+	int err;
+
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.rax) != TRAMP_RAX);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.rbx) != TRAMP_RBX);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.rcx) != TRAMP_RCX);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.rdx) != TRAMP_RDX);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.rdi) != TRAMP_RDI);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.rsi) != TRAMP_RSI);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.rbp) != TRAMP_RBP);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.rsp) != TRAMP_RSP);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.r8) != TRAMP_R8);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.r9) != TRAMP_R9);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.r10) != TRAMP_R10);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.r11) != TRAMP_R11);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.r12) != TRAMP_R12);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.r13) != TRAMP_R13);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.r14) != TRAMP_R14);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.r15) != TRAMP_R15);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.rip) != TRAMP_RIP);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.rflags) != TRAMP_RFLAGS);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.fs_base) != TRAMP_FS_BASE);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, regs.gs_base) != TRAMP_GS_BASE);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, user_cr3) != TRAMP_USER_CR3);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, host_cr3) != TRAMP_HOST_CR3);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, host_sp0) != TRAMP_HOST_SP0);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, host_sp2) != TRAMP_HOST_SP2);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, host_gs) != TRAMP_HOST_GS);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, host_kgs) != TRAMP_HOST_KGS);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, host_fs) != TRAMP_HOST_FS);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, host_star) != TRAMP_HOST_STAR);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, host_lstar) != TRAMP_HOST_LSTAR);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, host_sfmask) != TRAMP_HOST_SFMASK);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, user_star) != TRAMP_USER_STAR);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, user_lstar) != TRAMP_USER_LSTAR);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, user_sfmask) != TRAMP_USER_SFMASK);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, host_idt.limit) != TRAMP_HOST_IDT_LIM);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, user_idt.limit) != TRAMP_USER_IDT_LIM);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, stop_kind) != TRAMP_STOP_KIND);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, stop_trap) != TRAMP_STOP_TRAP);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, stop_err) != TRAMP_STOP_ERR);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, stop_cr2) != TRAMP_STOP_CR2);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_ctx, idt_table_va) != TRAMP_IDT_TABLE_VA);
+	BUILD_BUG_ON(sizeof(struct fki_x86_tramp_ctx) != TRAMP_CTX_SIZE);
+	BUILD_BUG_ON(offsetof(struct tss_struct, x86_tss.sp0) != TRAMP_TSS_SP0);
+	BUILD_BUG_ON(offsetof(struct tss_struct, x86_tss.sp2) != TRAMP_TSS_SP2);
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_idt, limit) != offsetof(struct desc_ptr, size));
+	BUILD_BUG_ON(offsetof(struct fki_x86_tramp_idt, base) != offsetof(struct desc_ptr, address));
+
+	if (!irqs_disabled())
+		return -EPERM;
+	if (!regs || !stop || !cr3 || (cr3 & ~PAGE_MASK) || !pfn_valid(PHYS_PFN(cr3)))
+		return -EINVAL;
+	if (!fki_x86_canonical(regs->rip) || !fki_x86_canonical(regs->fs_base) || !fki_x86_canonical(regs->gs_base))
+		return -EINVAL;
+
+	err = fki_user_idt_init();
+	if (err)
+		return err;
+
+	err = fki_x86_user_pml4_sync((fki_u64 *)phys_to_virt(cr3 & PAGE_MASK));
+	if (err)
+		return err;
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.regs = *regs;
+	ctx.regs.rflags = (regs->rflags & (X86_EFLAGS_CF | X86_EFLAGS_PF | X86_EFLAGS_AF |
+					   X86_EFLAGS_ZF | X86_EFLAGS_SF | X86_EFLAGS_TF |
+					   X86_EFLAGS_DF | X86_EFLAGS_OF | X86_EFLAGS_RF |
+					   X86_EFLAGS_AC | X86_EFLAGS_ID)) |
+			  X86_EFLAGS_FIXED | X86_EFLAGS_IF;
+	ctx.user_cr3 = cr3 & PAGE_MASK;
+	ctx.host_cr3 = __read_cr3();
+	ctx.host_sp0 = this_cpu_read(cpu_tss_rw.x86_tss.sp0);
+	ctx.host_sp2 = this_cpu_read(cpu_tss_rw.x86_tss.sp2);
+	rdmsrl(MSR_GS_BASE, ctx.host_gs);
+	rdmsrl(MSR_KERNEL_GS_BASE, ctx.host_kgs);
+	rdmsrl(MSR_FS_BASE, ctx.host_fs);
+	rdmsrl(MSR_STAR, ctx.host_star);
+	rdmsrl(MSR_LSTAR, ctx.host_lstar);
+	rdmsrl(MSR_SYSCALL_MASK, ctx.host_sfmask);
+	ctx.user_star = ((u64)__USER32_CS << 48) | ((u64)__KERNEL_CS << 32);
+	ctx.user_lstar = (u64)(unsigned long)fki_user_syscall;
+	ctx.user_sfmask = X86_EFLAGS_TF | X86_EFLAGS_DF | X86_EFLAGS_IF |
+			  X86_EFLAGS_IOPL | X86_EFLAGS_AC | X86_EFLAGS_NT;
+	store_idt((struct desc_ptr *)&ctx.host_idt);
+	ctx.user_idt.limit = sizeof(fki_user_idt) - 1;
+	ctx.user_idt.base = (u64)(unsigned long)fki_user_idt;
+	ctx.idt_table_va = (u64)(unsigned long)p_idt_table;
+
+	fki_x86_user_enter_asm(&ctx);
+
+	*regs = ctx.regs;
+	stop->kind = ctx.stop_kind;
+	stop->trapno = ctx.stop_trap;
+	stop->error_code = ctx.stop_err;
+	stop->cr2 = ctx.stop_cr2;
+	return 0;
+}
+EXPORT_SYMBOL(fki_x86_user_run);
+
 /* ---- arch init / exit ---- */
 
 int fki_arch_init(void)
 {
 	if (fki_resolve())
 		pr_warn("fki: some symbols are not resolvable; contiguous allocation may be limited\n");
+	if (fki_user_idt_init())
+		pr_warn("fki: idt_table is not resolvable; native user execution disabled\n");
 	pr_info("fki: x86_64 backend (no PAC; counter on the %s)\n", fki_tsc_ok ? "TSC" : "kernel clock");
 	fki_reserve();
 	return 0;
