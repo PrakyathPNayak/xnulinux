@@ -1161,6 +1161,41 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		return 0;
 	}
 #if !defined(__aarch64__)
+	if (call == LINUX64_CALL_X86_USER_PML4_SYNC) {
+		int err = fki_x86_user_pml4_sync((fki_u64 *)a1);
+		if (a2)
+			*(long long *)a2 = (long long)err;
+		return 0;
+	}
+	if (call == LINUX64_CALL_X86_USER_RUN) {
+		struct linux64_x86_user_req *q = (struct linux64_x86_user_req *)a1;
+		if (!q)
+			return 0;
+		struct fki_x86_user_regs regs = {
+			.rax = q->rax, .rbx = q->rbx, .rcx = q->rcx, .rdx = q->rdx,
+			.rdi = q->rdi, .rsi = q->rsi, .rbp = q->rbp, .rsp = q->rsp,
+			.r8 = q->r8, .r9 = q->r9, .r10 = q->r10, .r11 = q->r11,
+			.r12 = q->r12, .r13 = q->r13, .r14 = q->r14, .r15 = q->r15,
+			.rip = q->rip, .rflags = q->rflags,
+			.fs_base = q->fs_base, .gs_base = q->gs_base,
+		};
+		struct fki_x86_user_stop stop = { 0 };
+		int err = fki_x86_user_run(q->cr3, &regs, &stop);
+		q->result = err;
+		if (err == 0) {
+			q->rax = regs.rax; q->rbx = regs.rbx; q->rcx = regs.rcx; q->rdx = regs.rdx;
+			q->rdi = regs.rdi; q->rsi = regs.rsi; q->rbp = regs.rbp; q->rsp = regs.rsp;
+			q->r8 = regs.r8; q->r9 = regs.r9; q->r10 = regs.r10; q->r11 = regs.r11;
+			q->r12 = regs.r12; q->r13 = regs.r13; q->r14 = regs.r14; q->r15 = regs.r15;
+			q->rip = regs.rip; q->rflags = regs.rflags;
+			q->fs_base = regs.fs_base; q->gs_base = regs.gs_base;
+			q->stop_kind = stop.kind;
+			q->trapno = stop.trapno;
+			q->error_code = stop.error_code;
+			q->cr2 = stop.cr2;
+		}
+		return 0;
+	}
 	if (call == LINUX64_CALL_KERNEL_TABLES && window_l1) {	/* x86_64: a1 = XNU's PDPT, whose entries below Linux's own (510, 511) are installed */
 		static unsigned long long pdpt[512];
 		int n = 0, last = -1;
@@ -1238,8 +1273,12 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		logkv("xnu:   at line", a->line);
 		return assert_fatal;
 	}
-	if (call == LINUX64_CALL_USER_ENTER) {		/* the first entry into user space (linux64_el0_run follows) */
+	if (call == LINUX64_CALL_USER_ENTER) {		/* the first entry into user space */
+#if defined(__aarch64__)
 		logkv("xnu: XNU enters user space (EL0); user pc", a1);
+#else
+		logkv("xnu: XNU enters user space (Ring 3); user pc", a1);
+#endif
 		return 0;
 	}
 	if (call == LINUX64_CALL_HALT) {	/* the hosted system shut down: XNU would spin with this CPU's interrupts masked */

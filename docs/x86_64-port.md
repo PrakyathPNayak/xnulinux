@@ -5,9 +5,15 @@ next piece of work starts from the facts. It is a status page: delete a line whe
 
 ## What exists
 
-- `fki-ko/fki_x86_64.c`: FKI's x86_64 backend. No PAC and no EL0 host (`fki_caps()` is 0); the counter is the TSC; a
-  kernel fault in foreign code is resumed through a kprobe on `bad_area_nosemaphore`
-  (`fki-ko/test/x86probe/`, run as root).
+- `fki-ko/fki_x86_64.c`: FKI's x86_64 backend. No PAC; the counter is the TSC; a kernel fault in foreign code is
+  resumed through a kprobe on `bad_area_nosemaphore` (`fki-ko/test/x86probe/`, run as root).
+- Ring 3 user execution: `fki_x86_user_run()` (`fki-ko/fki_x86_user.S`) runs a register set in a user PML4 whose
+  kernel half `fki_x86_user_pml4_sync()` copies from Linux's, under an FKI-owned IDT of 256 stubs, with STAR/LSTAR/SFMASK,
+  FS base and `KERNEL_GS_BASE` swapped for the run and restored before it returns. Every stop comes back to the caller:
+  `SYSCALL` (`fki_user_syscall`, rip/rflags as the syscall left them), a `#PF` with CR2, an exception with its vector
+  and error code, or an external vector, which is forwarded to Linux's own `idt_table[vec]` first. The probe test covers
+  a SYSCALL, a `%gs`-based `#PF` and `int3`. `LINUX64_CALL_X86_USER_PML4_SYNC` (240) and `LINUX64_CALL_X86_USER_RUN`
+  (241) are the XNU side, which `xnu.ko` dispatches to FKI; `0017` is the machine layer that calls them.
 - `xnu-ko/world_x86_64.S`: the world switch. XNU and Linux share one address space, one GS base and one task stack.
   `xnu-ko/test/x86world/run-vm.sh` tests it in a throwaway QEMU/KVM guest of the host's own kernel: normal return,
   an upcall that resumes, an upcall that ends the run.
@@ -79,16 +85,17 @@ is the kernel collection `scripts/x86-kc-build.sh [workdir]` makes from it (`<wo
 Settled by what the arm64 layer does (`xnu-patches/0001`: Linux's `TTBR1`, `TTBR0` and vectors stay Linux's, XNU's thread
 pointer moved off `TPIDR_EL1`, the host installs XNU's kernel entries into Linux's top-level table), so x86 does the same:
 
-- XNU runs on Linux's CR3, GDT, IDT and `%gs`; faults in XNU code reach XNU through FKI's fault hook. XNU's x86 code must
+- XNU's kernel threads run on Linux's CR3, GDT, IDT and `%gs`; its user threads run in their own PML4 under FKI's
+  trampoline (`0017`), still with Linux's GDT selectors. Faults in XNU code reach XNU through FKI's fault hook. XNU's x86 code must
   stop using `%gs` for per-CPU data and stop loading its own CR3, GDT and IDT. The C side is done (patch `0003`: every
   `CPU_DATA()` access). The compiled kernel was checked, not only the source: `llvm-objdump -d` for `%gs:`, `swapgs` and
-  `wrgsbase`/`rdgsbase` finds 38 functions, all assembly except `act_machine_switch_pcb` (a `swapgs` pair). A leftover
-  `%gs:` access does not fault under Linux's `%gs`: it reads and writes Linux's per-CPU area at XNU's field offsets, so
-  this list is the set of functions that must never be reached until each is ported: the trap and interrupt paths
-  (`idt64.s`: `ks_dispatch*`, `ret_to_user`, `hndl_*`, `return_from_trap`, `idt64_*`), the context switch
-  (`Switch_context`, `Load_context`, `Shutdown_context`, `call_continuation`, `act_machine_switch_pcb`), the lock fast
-  paths (`hw_lock_byte_lock`/`unlock`, `preemption_underflow_panic`), `rip_cacheline_read*`, and the sleep/EFI paths
-  (`acpi_sleep_cpu`, `acpi_wake_prot_entry`, `pal_efi_call_in_32bit_mode`). `0004` is the tripwire for the C side: under
+  `wrgsbase`/`rdgsbase` finds 29 functions, all assembly. A leftover `%gs:` access does not fault under Linux's `%gs`:
+  it reads and writes Linux's per-CPU area at XNU's field offsets, so these must not be reached: the trap and interrupt
+  paths (`idt64.s`: `ks_dispatch*`, `ret_to_user`, `hndl_*`, `return_from_trap`, `idt64_*`, `trap_from_kernel`,
+  `ast_from_interrupt_user`), `rip_cacheline_read*`, and the sleep/EFI paths (`acpi_sleep_cpu`,
+  `acpi_wake_prot_entry`). `0006` and `0012` took the lock fast paths and the context switch off `%gs` (they find the
+  CPU's data with `RDPID`), and `0017` never returns through `idt64.s`: FKI's stubs catch user traps and
+  `linux64_fault_tramp` handles faults in XNU's code, so the trap paths stay unreachable. `0004` is the tripwire for the C side: under
   `LINUX64` every helper in `proc_reg.h` that writes machine state Linux owns (CR0/3/4, GDT, IDT, TR, LDT, `swapgs`, the
   segment registers, every `wrmsr`) ends the run with its own name and argument instead of executing
   (`linux64: XNU reached set_cr3_raw, arg 0x...`, checked in the VM). Linux 6.8 keeps the CPU number in
@@ -209,17 +216,35 @@ pointer moved off `TPIDR_EL1`, the host installs XNU's kernel entries into Linux
     the serial console as a `serial=` boot-arg would, and on x86 the console's `serial_putc` is the host's line output.
   - In the VM test (`run-vm.sh` with `kc-x86.bin`) the corecrypto kext's self tests pass, pthread starts, and XNU runs
     `bsd_init` through networking (loopback and the pseudo-interfaces attach) to the root: the collection also has
-    IOStorageFamily, HFSEncodings, hfs and XnuDisk, and the test gives the guest a disk file it makes in user space (a
+    IOStorageFamily, HFSEncodings, hfs and XnuDisk (and, since `0017`, PureDarwin's AMFI stub), and the test gives the
+    guest a disk file it makes in user space (a
     GUID partition table over one HFS+ partition; nothing is attached or mounted on the host), which `xnu.ko` hands to
     XnuDisk (`disk=`). XNU is told `rd=disk0s1`: XnuDisk publishes the media, the GUID scheme the partition, and hfs mounts it
     as the root (`hfs: mounted xnulinux on device b(1, 1)`).
-  - The wall after the root is user mode. XNU's first user thread went to `return_from_trap` and crashed there (there is
-    no x86 user mode: traps, user address spaces, `%gs` and the syscall path are not hosted), so `0018` ends the run at
-    `bsd_utaskbootstrap` with a panic that says so. The disk holds no `launchd` yet either.
+  - Before `0017` the run ended here: user space was not hosted, and XNU's first user thread crashed in
+    `return_from_trap`, so a patch stopped it at `bsd_utaskbootstrap` with a panic that said so.
   - Open: `IOKitInitializeTime` waits 30 s for an `IORTC` resource and 30 s for `IONVRAM` (x86 only) that nothing
     publishes yet, so each boot spends a minute there; a platform driver that publishes them is the fix. A burst of about
     200 `Spurious APIC interrupt (vector 0xFF)` lines in Linux's log, between `ulock_initialize` and XNU's first idle,
     predates `0014` and is not understood.
+- `0017`: Ring 3 user threads, hosted. `thread_exception_return` (locore.s) drops the kernel frames to the top of the
+  kernel stack and calls `linux64_user_return`, which builds a `linux64_x86_user_req` from the thread's saved state and
+  its pmap's user PML4 (`pmap_create` fills the kernel half from Linux's, `fki_x86_user_pml4_sync`) and hands it to FKI's
+  trampoline; the stop that comes back is dispatched as XNU's own code would dispatch it: SYSCALL to `unix_syscall64`,
+  `mach_call_munger64` or `machdep_syscall64` (`i386_exception` for the unknown classes), a `#PF` or an exception to
+  `user_trap`, an external vector back to the top of the loop after ASTs and XNU's timer poll. `copyio` walks the user
+  pmap's own page tables through the physmap when the target is not the kernel map (`linux64_copyio_user`), because
+  Linux's CR3 maps none of those addresses. The FPU state is loaded and saved around the run (`fp_load`/`fp_save`;
+  CR0.TS is never set, so no `#NM` can fire at Ring 3), FS base and `cthread_self` are per-thread. `int $255`
+  (`T_PREEMPT`) is Linux's vector, so preemption enabled at level 0 calls `ast_taken_kernel` directly.
+  - In the VM the first user task execs a static x86_64 Mach-O at `/sbin/launchd` on the HFS+ disk: no dyld and no
+    libSystem, just the test's `mini-init.py`, which opens `/dev/console`, writes a line and exits 0. It proves the path
+    end to end (the line reaches Linux's log through XNU's console, and `exit` returns through `unix_syscall64`); XNU
+    then panics `initproc failed to start`, which ends the run. devfs mounts now because the test disk has a `/dev`
+    directory (`devfs_kernel_mount` looks the mount point up in the root). Without the AMFI stub the run died in
+    `IOCurrentTaskHasEntitlement` on a NULL `amfi` as soon as user space started.
+  - The disk has no real Darwin userland yet, and the hosted x86 system still has no way to reach one: that is what a
+    launchd/dyld/libSystem build for x86_64 (PureDarwin's is arm64) would take.
 - The physical map and the other limits of this (the PDPT resync is done in `0011`): it covers only the GiBs the region touches (XNU's maps up to the highest
   address plus 4 GiB for devices); a region above 4 GiB is refused; `NKPT` (500 tables, 2 MiB) is more than the static
   range needs; there is no double map or kext basement.

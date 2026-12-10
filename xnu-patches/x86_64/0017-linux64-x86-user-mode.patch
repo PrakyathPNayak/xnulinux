@@ -1,0 +1,845 @@
+diff --git a/EXTERNAL_HEADERS/linux64/linux64_abi.h b/EXTERNAL_HEADERS/linux64/linux64_abi.h
+index 7238a48..f235ddf 100644
+--- a/EXTERNAL_HEADERS/linux64/linux64_abi.h
++++ b/EXTERNAL_HEADERS/linux64/linux64_abi.h
+@@ -43,6 +43,8 @@ enum linux64_call {
+ 	LINUX64_CALL_ICACHE_FLUSH   = 229,	/* EL0 host: a1 = va, a2 = size: cross-CPU icache flush */
+ 	LINUX64_CALL_USER_PAC_OP    = 230,	/* EL0 host: a1 = struct linux64_user_pac_req: user JOP key sign/auth */
+ 	LINUX64_CALL_UTCB_RUN       = 231,	/* EL0 host: run user context */
++	LINUX64_CALL_X86_USER_PML4_SYNC = 240,	/* x86_64: a1 = user PML4 VA, a2 = optional int64 result */
++	LINUX64_CALL_X86_USER_RUN       = 241,	/* x86_64: a1 = struct linux64_x86_user_req */
+ 	LINUX64_CALL_IDLE           = 810,	/* a1 = nanoseconds to XNU's next timer (0: one is due), a2 = this CPU's pending-IPI word
+ 					 * (the host does not sleep while it is set); the host runs Linux meanwhile */
+ 	LINUX64_CALL_PREEMPTED      = 811,	/* a host interrupt is pending: let Linux handle it; a1 = 1 from the kernel, 0 from EL0 */
+@@ -142,6 +144,20 @@ struct linux64_utcb_req {
+ 	__INT64_TYPE__ result;
+ };
+ 
++/* x86_64 Ring 3 user execution request (LINUX64_CALL_X86_USER_RUN). */
++struct linux64_x86_user_req {
++	__UINT64_TYPE__ cr3;
++	__UINT64_TYPE__ rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp;
++	__UINT64_TYPE__ r8, r9, r10, r11, r12, r13, r14, r15;
++	__UINT64_TYPE__ rip, rflags;
++	__UINT64_TYPE__ fs_base, gs_base;
++	__INT32_TYPE__ stop_kind;
++	__UINT32_TYPE__ trapno;
++	__UINT64_TYPE__ error_code;
++	__UINT64_TYPE__ cr2;
++	__INT64_TYPE__ result;
++};
++
+ /* User JOP-key PAC sign/auth request for EL0 hosts (LINUX64_CALL_USER_PAC_OP). */
+ enum {
+ 	LINUX64_PAC_KEY_IA = 0,
+diff --git a/osfmk/i386/AT386/model_dep.c b/osfmk/i386/AT386/model_dep.c
+index d80eae6..ea14ae5 100644
+--- a/osfmk/i386/AT386/model_dep.c
++++ b/osfmk/i386/AT386/model_dep.c
+@@ -655,6 +655,13 @@ __attribute__((noreturn))
+ void
+ halt_all_cpus(boolean_t reboot)
+ {
++#if defined(LINUX64)
++	extern unsigned long linux64_hook;
++	if (linux64_hook) {
++		extern void linux64_halt(boolean_t reboot) __attribute__((noreturn));
++		linux64_halt(reboot);
++	}
++#endif
+ 	if (reboot) {
+ 		printf("MACH Reboot\n");
+ 		PEHaltRestart( kPERestartCPU );
+diff --git a/osfmk/i386/bsd_i386_native.c b/osfmk/i386/bsd_i386_native.c
+index 1a82240..483e3d1 100644
+--- a/osfmk/i386/bsd_i386_native.c
++++ b/osfmk/i386/bsd_i386_native.c
+@@ -100,6 +100,9 @@ machine_thread_dup(
+ 	 * Copy the parent's cthread id and USER_CTHREAD descriptor, if 32-bit.
+ 	 */
+ 	child_pcb->cthread_self = parent_pcb->cthread_self;
++#if defined(LINUX64)
++	child_pcb->linux64_fs_base = parent_pcb->linux64_fs_base;
++#endif
+ 	if (!thread_is_64bit_addr(parent)) {
+ 		child_pcb->cthread_desc = parent_pcb->cthread_desc;
+ 	}
+diff --git a/osfmk/i386/fpu.c b/osfmk/i386/fpu.c
+index 8cbee48..9bff50b 100644
+--- a/osfmk/i386/fpu.c
++++ b/osfmk/i386/fpu.c
+@@ -1330,6 +1330,44 @@ fpinit(void)
+ 
+ uint64_t x86_isr_fp_simd_use;
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: CR0.TS stays 0 so #NM cannot fire in Ring 3. Ensure a user thread has an initialized
++ * FPU save area before linux64_user_return() calls fp_load() / fp_save() eagerly around Ring 3.
++ */
++void
++linux64_fpu_prepare(thread_t thr_act)
++{
++	pcb_t pcb = THREAD_TO_PCB(thr_act);
++	struct x86_fx_thread_state *ifps = 0;
++	xstate_t xstate = current_xstate();
++	boolean_t intr;
++
++	if (pcb->ifps != 0) {
++		return;
++	}
++	ifps = fp_state_alloc(xstate);
++	__nochk_bcopy((char *)&initial_fp_state, (char *)ifps,
++	    fp_state_size(xstate));
++	ifps->fp_save_layout = thread_is_64bit_addr(thr_act)
++	    ? (fpu_YMM_capable ? XSAVE64 : FXSAVE64)
++	    : (fpu_YMM_capable ? XSAVE32 : FXSAVE32);
++	ifps->fp_valid = TRUE;
++
++	intr = ml_set_interrupts_enabled(FALSE);
++	if (pcb->ifps == 0) {
++		pcb->ifps = ifps;
++		pcb->xstate = xstate;
++		ifps = 0;
++	}
++	(void)ml_set_interrupts_enabled(intr);
++
++	if (ifps) {
++		fp_state_free(ifps, xstate);
++	}
++}
++#endif
++
+ void
+ fpnoextflt(void)
+ {
+diff --git a/osfmk/i386/fpu.h b/osfmk/i386/fpu.h
+index c5a37b1..7195cac 100644
+--- a/osfmk/i386/fpu.h
++++ b/osfmk/i386/fpu.h
+@@ -126,6 +126,11 @@ extern void             fpu_dup_fxstate(
+ 	thread_t        parent,
+ 	thread_t        child);
+ extern void             fpnoextflt(void);
++#if defined(LINUX64)
++extern void             fp_save(thread_t thr_act);
++extern void             fp_load(thread_t thr_act);
++extern void             linux64_fpu_prepare(thread_t thr_act);
++#endif
+ extern void             fpextovrflt(void);
+ extern void             fpexterrflt(void);
+ extern void             fpSSEexterrflt(void);
+diff --git a/osfmk/i386/i386_lock.s b/osfmk/i386/i386_lock.s
+index a380679..04b0a09 100644
+--- a/osfmk/i386/i386_lock.s
++++ b/osfmk/i386/i386_lock.s
+@@ -67,6 +67,44 @@
+ 	LOAD_CPU_DATA					\
+ 	incl	PERCPU(CPU_PREEMPTION_LEVEL)
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: Linux owns the IDT (software int $255 would enter Linux's spurious/reserved handler instead of
++ * XNU's). Take AST_URGENT directly with interrupts off while preserving all caller-saved registers and flags.
++ */
++#define LINUX64_PREEMPT_ENABLE_TRAP			\
++	cli					;	\
++	pushq	%rbp				;	\
++	movq	%rsp, %rbp			;	\
++	pushq	%rax				;	\
++	pushq	%rcx				;	\
++	pushq	%rdx				;	\
++	pushq	%rsi				;	\
++	pushq	%rdi				;	\
++	pushq	%r8				;	\
++	pushq	%r9				;	\
++	pushq	%r10				;	\
++	pushq	%r11				;	\
++	andq	$-16, %rsp			;	\
++	call	EXT(ast_taken_kernel)		;	\
++	leaq	-72(%rbp), %rsp			;	\
++	popq	%r11				;	\
++	popq	%r10				;	\
++	popq	%r9				;	\
++	popq	%r8				;	\
++	popq	%rdi				;	\
++	popq	%rsi				;	\
++	popq	%rdx				;	\
++	popq	%rcx				;	\
++	popq	%rax				;	\
++	popq	%rbp				;	\
++	POPF
++#else
++#define LINUX64_PREEMPT_ENABLE_TRAP			\
++	POPF					;	\
++	int	$(T_PREEMPT)
++#endif
++
+ #define	PREEMPTION_LEVEL_DEBUG 1	
+ #if	PREEMPTION_LEVEL_DEBUG
+ #define	PREEMPTION_ENABLE				\
+@@ -79,8 +117,7 @@
+ 	PUSHF					;	\
+ 	testl	$EFL_IF, S_PC			;	\
+ 	jz	18f				;	\
+-	POPF					;	\
+-	int	$(T_PREEMPT)			;	\
++	LINUX64_PREEMPT_ENABLE_TRAP		;	\
+ 	jmp	19f				;	\
+ 17:							\
+ 	call	_preemption_underflow_panic	;	\
+@@ -97,8 +134,7 @@
+ 	PUSHF					;	\
+ 	testl	$EFL_IF, S_PC			;	\
+ 	jz	18f				;	\
+-	POPF					;	\
+-	int	$(T_PREEMPT)			;	\
++	LINUX64_PREEMPT_ENABLE_TRAP		;	\
+ 	jmp	19f				;	\
+ 18:							\
+ 	POPF					;	\
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index e9e3991..3d3e8a4 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -57,6 +57,9 @@
+ #include <vm/vm_map_xnu.h>
+ #include <architecture/i386/pio.h>
+ #include <i386/cpu_data.h>
++#if defined(LINUX64)
++#include <kern/ast.h>
++#endif
+ #include <machine/machine_cpc.h>
+ #if DEBUG
+ #define DBG(x...)       kprintf("DBG: " x)
+@@ -405,7 +408,13 @@ ml_set_interrupts_enabled(boolean_t enable)
+ 		__asm__ volatile ("sti;nop");
+ 
+ 		if ((get_preemption_level() == 0) && (*ast_pending() & AST_URGENT)) {
++#if defined(LINUX64)
++			__asm__ volatile ("cli" ::: "memory");
++			ast_taken_kernel();
++			__asm__ volatile ("sti;nop" ::: "memory");
++#else
+ 			__asm__ volatile ("int %0" :: "N" (T_PREEMPT));
++#endif
+ 		}
+ 	} else {
+ 		if (istate) {
+@@ -1288,7 +1297,13 @@ kernel_preempt_check(void)
+ 		 * now cause the PRE-EMPTION trap
+ 		 */
+ 		if (intr == TRUE) {
++#if defined(LINUX64)
++			__asm__ volatile ("cli" ::: "memory");
++			ast_taken_kernel();
++			__asm__ volatile ("sti;nop" ::: "memory");
++#else
+ 			__asm__ volatile ("int %0" :: "N" (T_PREEMPT));
++#endif
+ 		}
+ 	}
+ }
+diff --git a/osfmk/i386/pcb_native.c b/osfmk/i386/pcb_native.c
+index 480e184..6d20c68 100644
+--- a/osfmk/i386/pcb_native.c
++++ b/osfmk/i386/pcb_native.c
+@@ -544,11 +544,12 @@ act_machine_switch_pcb(thread_t old, thread_t new)
+ 
+ #if defined(LINUX64)
+ 	/*
+-	 * Hosted by xnu.ko: only kernel threads run so far. The segment registers, the TSS stack, the user GS base, the
+-	 * LDT and the user address space are Linux's to switch and come with user mode; what a kernel thread switch keeps
+-	 * is where its saved state is.
++	 * Hosted by xnu.ko: segment selectors, TSS stacks, and LDT stay Linux's; FS/GS bases are loaded on the
++	 * Ring 3 trampoline (linux64_user_return). Track per-CPU software state here.
+ 	 */
+ 	cdp->cpu_uber.cu_isf = (vm_offset_t) &pcb->iss->ss_64.isf;
++	cdp->cpu_uber.cu_user_gs_base = pcb->cthread_self;
++	cdp->cpu_task_map = is_saved_state64(pcb->iss) ? new->map->pmap->pm_task_map : TASK_MAP_32BIT;
+ 	cdp->cpu_curthread_do_segchk = new->machine.mthr_do_segchk;
+ 	(void)old;
+ 	(void)ldtp;
+@@ -830,6 +831,9 @@ machine_thread_create(
+ 	simple_lock_init(&pcb->lock, 0);
+ 
+ 	pcb->cthread_self = 0;
++#if defined(LINUX64)
++	pcb->linux64_fs_base = 0;
++#endif
+ 	pcb->uldt_selector = 0;
+ 	pcb->thread_gpu_ns = 0;
+ 	/* Ensure that the "cthread" descriptor describes a valid
+@@ -928,6 +932,7 @@ machine_thread_set_tsd_base(
+ 	pcb_t pcb = THREAD_TO_PCB(thread);
+ 	pcb->cthread_self = tsd_base;
+ 
++#if !defined(LINUX64)
+ 	if (!thread_is_64bit_addr(thread)) {
+ 		/* Set up descriptor for later use */
+ 		struct real_descriptor desc = {
+@@ -943,6 +948,7 @@ machine_thread_set_tsd_base(
+ 		pcb->cthread_desc = desc;
+ 		saved_state32(pcb->iss)->gs = USER_CTHREAD;
+ 	}
++#endif
+ 
+ 	/* For current thread, make the TSD base active immediately */
+ 	if (thread == current_thread()) {
+@@ -951,17 +957,21 @@ machine_thread_set_tsd_base(
+ 
+ 			mp_disable_preemption();
+ 			cdp = current_cpu_datap();
++#if !defined(LINUX64)
+ 			if ((cdp->cpu_uber.cu_user_gs_base != pcb->cthread_self) ||
+ 			    (pcb->cthread_self != rdmsr64(MSR_IA32_KERNEL_GS_BASE))) {
+ 				wrmsr64(MSR_IA32_KERNEL_GS_BASE, tsd_base);
+ 			}
++#endif
+ 			cdp->cpu_uber.cu_user_gs_base = tsd_base;
+ 			mp_enable_preemption();
+ 		} else {
++#if !defined(LINUX64)
+ 			/* assign descriptor */
+ 			mp_disable_preemption();
+ 			*ldt_desc_p(USER_CTHREAD) = pcb->cthread_desc;
+ 			mp_enable_preemption();
++#endif
+ 		}
+ 	}
+ 
+diff --git a/osfmk/i386/pmap.h b/osfmk/i386/pmap.h
+index 2edb044..4c062a1 100644
+--- a/osfmk/i386/pmap.h
++++ b/osfmk/i386/pmap.h
+@@ -681,6 +681,12 @@ set_dirbase(pmap_t tpmap, thread_t thread, int my_cpu)
+ 	boolean_t priorpagezero = cpu_datap(ccpu)->cpu_pagezero_mapped;
+ 	cpu_datap(ccpu)->cpu_pagezero_mapped = nopagezero;
+ 
++#if defined(LINUX64)
++	/* Hosted by xnu.ko: hardware CR3 stays Linux's; track the active software pmap CR3 for TLB flushes. */
++	cpu_datap(ccpu)->cpu_active_cr3 = pcr3 | (cpu_datap(ccpu)->cpu_active_cr3 & 1);
++	(void)thread;
++	(void)priorpagezero;
++#else
+ 	if (__probable(!no_shared_cr3)) {
+ 		if (__improbable(nopagezero)) {
+ 			boolean_t copyio_active = ((thread->machine.specFlags & CopyIOActive) != 0);
+@@ -707,6 +713,7 @@ set_dirbase(pmap_t tpmap, thread_t thread, int my_cpu)
+ 			set_cr3_raw(cpu_datap(ccpu)->cpu_kernel_cr3);
+ 		}
+ 	}
++#endif
+ }
+ 
+ /*
+diff --git a/osfmk/i386/thread.h b/osfmk/i386/thread.h
+index a06e374..6687028 100644
+--- a/osfmk/i386/thread.h
++++ b/osfmk/i386/thread.h
+@@ -127,6 +127,9 @@ struct machine_thread {
+ 
+ #ifdef  MACH_BSD
+ 	uint64_t                cthread_self;   /* for use of cthread package */
++#if defined(LINUX64)
++	uint64_t                linux64_fs_base; /* saved/restored across Ring 3 entry */
++#endif
+ 	struct real_descriptor  cthread_desc;
+ 	unsigned long           uldt_selector;  /* user ldt selector to set */
+ 	struct real_descriptor  uldt_desc;      /* actual user setable ldt */
+diff --git a/osfmk/x86_64/copyio.c b/osfmk/x86_64/copyio.c
+index efa4a8d..c16ff97 100644
+--- a/osfmk/x86_64/copyio.c
++++ b/osfmk/x86_64/copyio.c
+@@ -36,6 +36,9 @@
+ #include <i386/cpuid.h>
+ #include <i386/vmx.h>
+ #include <vm/pmap.h>
++#if defined(LINUX64)
++#include <i386/pmap_internal.h>
++#endif
+ #include <vm/vm_map.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_fault.h>
+@@ -99,6 +102,134 @@ extern int _copyout_atomic64(const uint64_t *u64, char *src);
+ #define COPYOUTATOMIC32 7       /* from user virtual to kernel virtual */
+ #define COPYOUTATOMIC64 8       /* from user virtual to kernel virtual */
+ 
++#if defined(LINUX64)
++extern uint64_t linux64_phys_end;
++
++/*
++ * Hosted by xnu.ko: XNU's kernel CR3 is Linux's and never maps Ring 3 addresses. Copy to/from user space by
++ * walking XNU's user page tables under PMAP_LOCK_SHARED and reading/writing the mapped physical page through
++ * the physmap window, faulting missing or under-permission pages on demand via vm_fault().
++ */
++static int
++linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
++    user_addr_t user_addr, char *kernel_addr, vm_size_t nbytes, vm_size_t *lencopied)
++{
++	boolean_t write = (copy_type == COPYOUT || copy_type == COPYOUTPHYS ||
++	    copy_type == COPYOUTATOMIC32 || copy_type == COPYOUTATOMIC64);
++	boolean_t is_phys = (copy_type == COPYINPHYS || copy_type == COPYOUTPHYS);
++	user_addr_t uaddr = user_addr;
++	char *kcur = is_phys ? (char *)PHYSMAP_PTOV(kernel_addr) : kernel_addr;
++	vm_size_t rem = nbytes;
++	vm_size_t copied = 0;
++	boolean_t faulted = FALSE;
++
++	for (;;) {
++		PMAP_LOCK_SHARED(pmap);
++		pt_entry_t *ptep = pmap_pte(pmap, trunc_page(uaddr));
++		pt_entry_t pte = ptep ? *ptep : 0;
++
++		if (!ptep || ((pte & (INTEL_PTE_VALID | INTEL_PTE_USER)) != (INTEL_PTE_VALID | INTEL_PTE_USER)) ||
++		    (write && !(pte & INTEL_PTE_WRITE))) {
++			PMAP_UNLOCK_SHARED(pmap);
++			if (faulted || get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
++				return EFAULT;
++			}
++			kern_return_t kr = vm_fault(thread->map, vm_map_trunc_page(uaddr, PAGE_MASK),
++			    write ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ,
++			    FALSE, VM_KERN_MEMORY_NONE, THREAD_ABORTSAFE, NULL, 0);
++			if (kr != KERN_SUCCESS) {
++				return EFAULT;
++			}
++			faulted = TRUE;
++			continue;
++		}
++
++		uint64_t pa, avail;
++		if (pte & INTEL_PTE_PS) {
++			uint64_t off = (uint64_t)uaddr & (uint64_t)PDMASK;
++			pa = (pte & PG_FRAME & ~(uint64_t)PDMASK) + off;
++			avail = (uint64_t)NBPD - off;
++		} else {
++			uint64_t off = (uint64_t)uaddr & (uint64_t)PAGE_MASK;
++			pa = pte_to_pa(pte) + off;
++			avail = (uint64_t)PAGE_SIZE - off;
++		}
++
++		if (pa < (linux64_phys_base & ~(uint64_t)PDMASK) || pa >= linux64_phys_end ||
++		    pa > (UINT64_MAX - physmap_base) || (pa + physmap_base) >= physmap_max) {
++			PMAP_UNLOCK_SHARED(pmap);
++			return EFAULT;
++		}
++
++		pt_entry_t need_bits = INTEL_PTE_REF | (write ? INTEL_PTE_MOD : 0);
++		if ((pte & need_bits) != need_bits) {
++			__atomic_fetch_or(ptep, need_bits, __ATOMIC_RELAXED);
++		}
++
++		void *up = PHYSMAP_PTOV(pa);
++
++		switch (copy_type) {
++		case COPYINATOMIC32:
++			*(uint32_t *)(uintptr_t)kernel_addr = __atomic_load_n((const uint32_t *)up, __ATOMIC_RELAXED);
++			PMAP_UNLOCK_SHARED(pmap);
++			return 0;
++		case COPYINATOMIC64:
++			*(uint64_t *)(uintptr_t)kernel_addr = __atomic_load_n((const uint64_t *)up, __ATOMIC_RELAXED);
++			PMAP_UNLOCK_SHARED(pmap);
++			return 0;
++		case COPYOUTATOMIC32:
++			__atomic_store_n((uint32_t *)up, *(const uint32_t *)(const void *)kernel_addr, __ATOMIC_RELAXED);
++			PMAP_UNLOCK_SHARED(pmap);
++			return 0;
++		case COPYOUTATOMIC64:
++			__atomic_store_n((uint64_t *)up, *(const uint64_t *)(const void *)kernel_addr, __ATOMIC_RELAXED);
++			PMAP_UNLOCK_SHARED(pmap);
++			return 0;
++		case COPYINSTR: {
++			vm_size_t chunk = MIN(rem, (vm_size_t)avail);
++			const char *src = (const char *)up;
++			for (vm_size_t i = 0; i < chunk; i++) {
++				char c = src[i];
++				kcur[copied + i] = c;
++				if (c == '\0') {
++					*lencopied = copied + i + 1;
++					PMAP_UNLOCK_SHARED(pmap);
++					return 0;
++				}
++			}
++			PMAP_UNLOCK_SHARED(pmap);
++			copied += chunk;
++			uaddr += chunk;
++			rem -= chunk;
++			faulted = FALSE;
++			if (rem == 0) {
++				*lencopied = copied;
++				return ENAMETOOLONG;
++			}
++			break;
++		}
++		default: {
++			vm_size_t chunk = MIN(rem, (vm_size_t)avail);
++			if (write) {
++				bcopy(kcur, up, chunk);
++			} else {
++				bcopy(up, kcur, chunk);
++			}
++			PMAP_UNLOCK_SHARED(pmap);
++			kcur += chunk;
++			uaddr += chunk;
++			rem -= chunk;
++			faulted = FALSE;
++			if (rem == 0) {
++				return 0;
++			}
++			break;
++		}
++		}
++	}
++}
++#endif
++
+ #if ENABLE_SMAPLOG
+ typedef struct {
+ 	uint64_t        timestamp;
+@@ -232,6 +363,14 @@ copyio(int copy_type, user_addr_t user_addr, char *kernel_addr,
+ 	}
+ #endif
+ 
++#if defined(LINUX64)
++	if ((pmap != kernel_pmap) && (use_kernel_map == 0)) {
++		error = linux64_copyio_user(thread, pmap, copy_type, user_addr,
++		    kernel_addr, nbytes, lencopied);
++		goto out;
++	}
++#endif
++
+ 	/*
+ 	 * If the no_shared_cr3 boot-arg is set (true), the kernel runs on
+ 	 * its own pmap and cr3 rather than the user's -- so that wild accesses
+@@ -242,7 +381,12 @@ copyio(int copy_type, user_addr_t user_addr, char *kernel_addr,
+ 	 */
+ 	recursive_CopyIOActive = thread->machine.specFlags & CopyIOActive;
+ 
++#if defined(LINUX64)
++	boolean_t pdswitch = FALSE;
++	(void)nopagezero;
++#else
+ 	boolean_t pdswitch = no_shared_cr3 || nopagezero;
++#endif
+ 
+ 	if (__improbable(pdswitch)) {
+ 		istate = ml_set_interrupts_enabled(FALSE);
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 5ac0bee..6a341f5 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -35,11 +35,26 @@
+ #include <i386/pal_native.h>
+ #include <i386/trap.h>
+ #include <vm/vm_map.h>
++#include <vm/vm_map_xnu.h>
+ #include <vm/vm_fault.h>
+ #include <console/serial_protos.h>
+ #include <libkern/crypto/crypto_internal.h>
+ #include <libkern/kernel_mach_header.h>
+ #include <mach-o/loader.h>
++#include <sys/csr.h>
++#include <kern/ast.h>
++#include <kern/recount.h>
++#include <kern/task.h>
++#include <i386/fpu.h>
++#include <i386/trap_internal.h>
++#include <i386/machdep_call.h>
++#include <i386/Diagnostics.h>
++#include <i386/commpage/commpage.h>
++#include <mach/i386/syscall_sw.h>
++#include <mach/exception_types.h>
++
++extern void unix_syscall64(x86_saved_state_t *);
++extern void mach_call_munger64(x86_saved_state_t *);
+ 
+ extern bool serial_console_enabled;	/* osfmk/console: what i386_init sets for a serial= boot-arg */
+ extern int disableConsoleOutput;
+@@ -345,6 +360,217 @@ linux64_pdpt_changed(void)
+ 	linux64_call2(LINUX64_CALL_KERNEL_TABLES, (unsigned long)IdlePDPT, 0);
+ }
+ 
++void linux64_user_pml4_sync(pml4_entry_t *pml4);
++__attribute__((noreturn)) void linux64_halt(boolean_t reboot);
++__attribute__((noreturn)) void linux64_user_return(void);
++
++/* Copy Linux's upper-half PML4 entries (256..511) into a freshly created user pmap's PML4. */
++void
++linux64_user_pml4_sync(pml4_entry_t *pml4)
++{
++	int64_t err = -1;
++
++	if (!linux64_hook) {
++		return;
++	}
++	linux64_call2(LINUX64_CALL_X86_USER_PML4_SYNC, (unsigned long)pml4, (unsigned long)&err);
++	if (err != 0) {
++		panic("linux64: LINUX64_CALL_X86_USER_PML4_SYNC failed (%lld)", (long long)err);
++	}
++}
++
++__attribute__((noreturn)) void
++linux64_halt(boolean_t reboot)
++{
++	linux64_call2(LINUX64_CALL_HALT, reboot ? 1 : 0, 0);
++	__builtin_unreachable();
++}
++
++/*
++ * Return a 64-bit user thread to Ring 3 via FKI's trampoline (locore.s resets %rsp and calls here with
++ * interrupts disabled). Loops on interrupts, page faults, exceptions, and diag calls; UNIX/Mach/MDEP
++ * syscalls re-enter via thread_exception_return().
++ */
++__attribute__((noreturn)) void
++linux64_user_return(void)
++{
++	static bool entered = false;
++	thread_t thread = current_thread();
++	pcb_t pcb = THREAD_TO_PCB(thread);
++	bool check_pfz = false;
++	struct linux64_x86_user_req req;
++
++	if (!thread_is_64bit_addr(thread)) {
++		panic("linux64: 32-bit user threads are not supported on x86_64");
++	}
++
++	for (;;) {
++		/* interrupts are disabled on every iteration */
++		thread->iotier_override = -1;
++
++		if (__improbable(*ast_pending() != 0)) {
++			if (check_pfz) {
++				uint32_t pfz = commpage_is_in_pfz64(pcb->iss->ss_64.isf.rip);
++				if (pfz != 0) {
++					pcb->iss->ss_64.rbx = pfz;
++					goto enter_user;
++				}
++			}
++			check_pfz = false;
++			ast_taken_user();
++			pal_cli();
++			continue;
++		}
++
++enter_user:
++		check_pfz = false;
++		if (__improbable(pcb->ifps == NULL)) {
++			pal_sti();
++			linux64_fpu_prepare(thread);
++			pal_cli();
++			if (__improbable(*ast_pending() != 0)) {
++				continue;
++			}
++		}
++
++		x86_saved_state64_t *ss = &pcb->iss->ss_64;
++		ss->isf.cs = USER64_CS;
++		ss->isf.ss = USER_DS;
++		ss->isf.rflags = (ss->isf.rflags & ~EFL_USER_CLEAR) | EFL_USER_SET;
++
++		req.cr3 = (uint64_t)thread->map->pmap->pm_cr3;
++		req.rax = ss->rax;
++		req.rbx = ss->rbx;
++		req.rcx = ss->rcx;
++		req.rdx = ss->rdx;
++		req.rdi = ss->rdi;
++		req.rsi = ss->rsi;
++		req.rbp = ss->rbp;
++		req.rsp = ss->isf.rsp;
++		req.r8 = ss->r8;
++		req.r9 = ss->r9;
++		req.r10 = ss->r10;
++		req.r11 = ss->r11;
++		req.r12 = ss->r12;
++		req.r13 = ss->r13;
++		req.r14 = ss->r14;
++		req.r15 = ss->r15;
++		req.rip = ss->isf.rip;
++		req.rflags = ss->isf.rflags;
++		req.fs_base = pcb->linux64_fs_base;
++		req.gs_base = pcb->cthread_self;
++		req.stop_kind = 0;
++		req.trapno = 0;
++		req.error_code = 0;
++		req.cr2 = 0;
++		req.result = -1;
++
++		if (__improbable(!entered)) {
++			entered = true;
++			linux64_call2(LINUX64_CALL_USER_ENTER, req.rip, 0);
++		}
++
++		fp_load(thread);
++		recount_enter_user();
++		linux64_call2(LINUX64_CALL_X86_USER_RUN, (unsigned long)&req, 0);
++		if (req.result != 0) {
++			panic("linux64: LINUX64_CALL_X86_USER_RUN failed (%lld)", (long long)req.result);
++		}
++		fp_save(thread);
++		recount_leave_user();
++
++		ss->rax = req.rax;
++		ss->rbx = req.rbx;
++		ss->rcx = req.rcx;
++		ss->rdx = req.rdx;
++		ss->rdi = req.rdi;
++		ss->rsi = req.rsi;
++		ss->rbp = req.rbp;
++		ss->isf.rsp = req.rsp;
++		ss->r8 = req.r8;
++		ss->r9 = req.r9;
++		ss->r10 = req.r10;
++		ss->r11 = req.r11;
++		ss->r12 = req.r12;
++		ss->r13 = req.r13;
++		ss->r14 = req.r14;
++		ss->r15 = req.r15;
++		ss->isf.rip = req.rip;
++		ss->isf.rflags = req.rflags;
++		pcb->linux64_fs_base = req.fs_base;
++		pcb->cthread_self = req.gs_base;
++		current_cpu_datap()->cpu_uber.cu_user_gs_base = pcb->cthread_self;
++
++		if (__improbable(get_threadtask(thread)->vtimers != 0)) {
++			thread_ast_set(thread, AST_BSD);
++			ast_on(AST_BSD);
++		}
++
++		linux64_timer_poll();
++
++		switch (req.stop_kind) {
++		case LINUX64_STOP_INTERRUPT:
++			check_pfz = true;
++			break;
++
++		case LINUX64_STOP_PAGEFAULT:
++			ss->isf.trapno = T_PAGE_FAULT;
++			ss->isf.err = req.error_code;
++			ss->cr2 = req.cr2;
++			user_trap(pcb->iss);
++			pal_cli();
++			check_pfz = true;
++			break;
++
++		case LINUX64_STOP_EXCEPTION:
++			ss->isf.trapno = (uint16_t)req.trapno;
++			ss->isf.err = req.error_code;
++			ss->cr2 = req.cr2;
++			user_trap(pcb->iss);
++			pal_cli();
++			check_pfz = true;
++			break;
++
++		case LINUX64_STOP_SYSCALL: {
++			ss->isf.trapno = T_SYSCALL;
++			uint32_t sclass = (uint32_t)((ss->rax & SYSCALL_CLASS_MASK) >> SYSCALL_CLASS_SHIFT);
++			switch (sclass) {
++			case SYSCALL_CLASS_UNIX:
++				thread->syscalls_unix++;
++				pal_sti();
++				unix_syscall64(pcb->iss);
++				break;
++			case SYSCALL_CLASS_MACH:
++				thread->syscalls_mach++;
++				pal_sti();
++				mach_call_munger64(pcb->iss);
++				break;
++			case SYSCALL_CLASS_MDEP:
++				pal_sti();
++				machdep_syscall64(pcb->iss);
++				break;
++			case SYSCALL_CLASS_DIAG:
++				if (diagCall64(pcb->iss)) {
++					goto enter_user;
++				}
++				pal_sti();
++				i386_exception(EXC_SYSCALL, 0x6000, 1);
++				break;
++			default:
++				pal_sti();
++				i386_exception(EXC_SYSCALL, ss->rax, 1);
++				break;
++			}
++			break;
++		}
++
++		default:
++			panic("linux64: unexpected Ring 3 stop kind %u (trap %u, err 0x%llx, rip 0x%llx)",
++			    req.stop_kind, req.trapno, req.error_code, req.rip);
++		}
++	}
++}
++
+ static void
+ linux64_percpu_check(void)
+ {
+@@ -374,6 +600,7 @@ linux64_percpu_check(void)
+ static boot_args linux64_boot_args;
+ static EfiMemoryRange linux64_memmap[1];
+ uint64_t linux64_phys_base;
++uint64_t linux64_phys_end;
+ extern const char version[];
+ uint64_t linux64_tsc_hz;
+ 
+@@ -389,6 +616,8 @@ linux64_platform_check(const struct linux64_x86_boot *b)
+ 	ba->efiMode = 64;
+ 	strlcpy(ba->CommandLine, b->cmdline, sizeof(ba->CommandLine));
+ 	linux64_phys_base = b->phys_base;
++	ba->flags = kBootArgsFlagCSRActiveConfig;
++	ba->csrActiveConfig = CSR_ALLOW_UNTRUSTED_KEXTS | CSR_ALLOW_KERNEL_DEBUGGER;
+ 	ba->kaddr = (uint32_t)(b->phys_base + b->image_pa);
+ 	ba->ksize = (uint32_t)b->image_size;
+ 	ba->deviceTreeP = (uint32_t)(b->phys_base + b->dt_pa);
+@@ -456,6 +685,7 @@ static void
+ linux64_idle_pts_init(const struct linux64_x86_boot *b)
+ {
+ 	uint64_t region_pa = b->phys_base, region_end = b->phys_base + b->mem_base + b->mem_size;
++	linux64_phys_end = region_end;
+ 	uint64_t g, first_g = region_pa >> PDPTSHIFT, last_g = (region_end - 1) >> PDPTSHIFT;
+ 
+ 	/* as Idle_PTs_init: the first call sets up the early random generator, which zalloc and others read from later on */
+diff --git a/osfmk/x86_64/locore.s b/osfmk/x86_64/locore.s
+index 9aef121..27a4872 100644
+--- a/osfmk/x86_64/locore.s
++++ b/osfmk/x86_64/locore.s
+@@ -65,6 +65,7 @@
+ #include <i386/postcode.h>
+ #include <i386/proc_reg.h>
+ #include <i386/trap.h>
++#include <i386/mp.h>
+ #include <assym.s>
+ #include <mach/exception_types.h>
+ #include <config_dtrace.h>
+@@ -182,8 +183,17 @@ LEXT(thread_exception_return_internal)
+ LEXT(thread_exception_return)
+ #endif
+ 	cli
++#if defined(LINUX64)
++	/* Hosted by xnu.ko: discard the kernel frames up to the stack top and dispatch Ring 3 via FKI. */
++	LOAD_CPU_DATA
++	movq	PERCPU(CPU_KERNEL_STACK), %rsp
++	andq	$-16, %rsp
++	call	EXT(linux64_user_return)
++	hlt
++#else
+ 	xorl	%ecx, %ecx		/* don't check if we're in the PFZ */
+ 	jmp	EXT(return_from_trap)
++#endif
+ 
+ /*
+  * Copyin/out from user/kernel address space.
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+index 5ddeb31..2e9bc68 100644
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -1740,6 +1740,10 @@ pmap_create_options(
+ #endif
+ 		pml4_entry_t    *pml4u = pmap64_user_pml4(p, 0ULL);
+ 		pml4u[KERNEL_DBLMAP_PML4_INDEX] = kpml4[KERNEL_DBLMAP_PML4_INDEX];
++#if defined(LINUX64)
++		extern void linux64_user_pml4_sync(pml4_entry_t *pml4);
++		linux64_user_pml4_sync(pml4);
++#endif
+ 	}
+ 
+ #if MACH_ASSERT

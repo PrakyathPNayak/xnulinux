@@ -28,10 +28,10 @@ mkdir -p "$NETINC"; cp "$SDK/usr/include/TargetConditionals.h" "$NETINC/"
 PD_URL=https://github.com/AFK-surf/PureDarwin PD_REV=b3b4b2812fdd1c5c251dc3089b5a1a9e00d29970
 MBEDTLS_URL=https://github.com/Mbed-TLS/mbedtls MBEDTLS_REV=$(sed -n 's/^MBEDTLS_REV=//p' "$POC/kexts/free/corecrypto/mbedtls.rev")
 E=src/Kernel/Extensions
-# a checkout that predates the root device's kexts is fetched again (sparse: its paths are the ones below)
-[ -d "$S/pd/$E/IOStorageFamily" ] || rm -rf "$S/pd"
-fetch "$PD_URL" "$PD_REV" "$S/pd" /$E/pthread/ /$E/IOStorageFamily/ /$E/HFSEncodings/ /$E/hfs/ /src/Kernel/xnu/EXTERNAL_HEADERS/ \
-	/src/Libraries/libSystem/pthread/include/ /src/Libraries/libSystem/pthread/private/
+# a checkout that predates the root device's or AMFI's kexts is fetched again (sparse: its paths are the ones below)
+[ -d "$S/pd/$E/IOStorageFamily" ] && [ -d "$S/pd/$E/amfi" ] || rm -rf "$S/pd"
+fetch "$PD_URL" "$PD_REV" "$S/pd" /$E/pthread/ /$E/IOStorageFamily/ /$E/HFSEncodings/ /$E/hfs/ /$E/amfi/ \
+	/src/Kernel/xnu/EXTERNAL_HEADERS/ /src/Libraries/libSystem/pthread/include/ /src/Libraries/libSystem/pthread/private/
 fetch "$MBEDTLS_URL" "$MBEDTLS_REV" "$S/mbedtls" /include/ /library/
 E=$S/pd/src/Kernel/Extensions
 F=$POC/kexts/free
@@ -42,6 +42,13 @@ MBED=(); for f in $(sed -n 's/^MBEDTLS_SOURCES=//p' "$C/mbedtls.rev"); do MBED+=
 ( cd "$C" && kcc "$O/corecrypto" -I "$C" -I "$POC/xnu-patches/corecrypto/include" \
 	-I "$S/mbedtls/include" -I "$S/mbedtls/library" --after "$C/compat" -D 'MBEDTLS_CONFIG_FILE="mbedtls_config_xnulinux.h"' \
 	cc_kext.c cc_digest.c cc_aes.c cc_des.c cc_chachapoly.c cc_rsa.c cc_platform.c cc_selftest.c "${MBED[@]}" )
+# PureDarwin's AMFI stub, as scripts/free-kc/build.sh builds it: XNU calls through `amfi` (IOCurrentTaskHasEntitlement,
+# the vnode and trust-cache hooks) as soon as user space starts, and nothing else provides it. Its CoreEntitlements and
+# TrustCache headers come after this kernel's own.
+mkdir -p "$W/ce-inc"; ln -sfn "$S/pd/src/Kernel/xnu/EXTERNAL_HEADERS/CoreEntitlements" "$W/ce-inc/CoreEntitlements"
+( cd "$E/amfi" && kcc "$O/amfi" --kext-view -I "$F/compat/include" -I "$W/ce-inc" \
+	--after "$S/pd/src/Kernel/xnu/EXTERNAL_HEADERS" -D XNU_KERNEL_PRIVATE -D MACH_KERNEL_PRIVATE -D PRIVATE=1 \
+	--cflag=-Wno-int-conversion --cflag=-Wno-implicit-function-declaration amfi_kext_main.c amfi_entitlements.cpp )
 # pthread, as scripts/free-kc/build.sh builds it, with the compat object it links
 ( cd "$E/pthread" && kcc "$O/pthread" --kext-view -I "$E/pthread/compat" -I "$E/pthread" \
 	-I "$S/pd/src/Libraries/libSystem/pthread/include" -I "$S/pd/src/Libraries/libSystem/pthread/private" \
@@ -66,7 +73,7 @@ sed -e '/^extern int tsleep(void \*chan/d; /^extern int proc_is_forcing_hfs_case
 # the compat objects these link (genspec.py names them)
 for c in kmod-start osmalloc loadtag kalloc-type; do ( cd "$F/compat" && kcc "$O/compat/$c" --kext-view $c.c ); done
 
-python3 "$POC/scripts/free-kc/genspec.py" "$S" "$O" "$O/specs" corecrypto pthread IOStorageFamily HFSEncodings hfs
+python3 "$POC/scripts/free-kc/genspec.py" "$S" "$O" "$O/specs" corecrypto amfi pthread IOStorageFamily HFSEncodings hfs
 python3 - "$POC/kexts/XnuDisk/XnuDisk.json" "$O/XnuDisk/objects.json" "$O/specs/XnuDisk.json" <<'PY'
 import json, sys
 spec = json.load(open(sys.argv[1]))
@@ -74,5 +81,5 @@ spec['objects'] = sys.argv[2]
 json.dump(spec, open(sys.argv[3], 'w'), indent=1)
 PY
 python3 "$POC/scripts/kclink/kclink_x86.py" "$KERNEL" "$X/xnu" "$X/out/kc-x86.bin" \
-	--native "$O/specs/corecrypto.json" "$O/specs/pthread.json" "$O/specs/IOStorageFamily.json" \
+	--native "$O/specs/corecrypto.json" "$O/specs/amfi.json" "$O/specs/pthread.json" "$O/specs/IOStorageFamily.json" \
 	"$O/specs/HFSEncodings.json" "$O/specs/hfs.json" "$O/specs/XnuDisk.json"

@@ -1,12 +1,15 @@
 #!/bin/bash
 # SPDX-License-Identifier: APSL-2.0
 # Build the world-switch test against the host's kernel and run it in a throwaway QEMU/KVM guest of that same kernel, so
-# a bug in the switch costs nothing. Needs qemu-system-x86_64, busybox-static and sudo (for /dev/kvm and the kernel
-# image, both root-only on Ubuntu). Usage: bash run-vm.sh [workdir] [x86_64-kernel]   (workdir default: a fresh directory
+# a bug in the switch costs nothing. Needs qemu-system-x86_64, busybox-static, gdisk and hfsprogs, and sudo (for /dev/kvm
+# and the kernel image, both root-only on Ubuntu, and to put the init on the test disk's HFS+ volume through a loop
+# device on a temp file). Usage: bash run-vm.sh [workdir] [x86_64-kernel]   (workdir default: a fresh directory
 # under $TMPDIR). The kernel is a kernel collection (kc-x86.bin, scripts/x86-kc-build.sh), which XNU boots through
 # kernel_bootstrap_thread and bsd_init, to the mounted root (a GUID-partitioned HFS+ disk the script makes, XnuDisk's, the
-# root XNU takes by rd=disk0s1) and the wall after it: user mode, or a lone kernel.development, which stops where XNU first
-# wants the corecrypto kext; the image's Mach-O file type (MH_FILESET or not) says which end is checked. With either
+# root XNU takes by rd=disk0s1), and from there into Ring 3: the disk's /sbin/launchd is a static x86_64 Mach-O (mini-init.py,
+# there is no Darwin userland for x86 yet) that opens /dev/console, writes one line through XNU's write(2) and exits 0, so
+# XNU panics "initproc failed to start" and the run ends. A lone kernel.development stops where XNU first wants the
+# corecrypto kext; the image's Mach-O file type (MH_FILESET or not) says which end is checked. With either
 # (docs/x86_64-port.md) the guest also loads the real
 # xnu.ko, maps the kernel at its link address in the top window (mode=3), has XNU's own strlen and crc32 run there, and
 # runs its x86 LINUX64 entry through the world switch: XNU's per-CPU accessors read the boot CPU's data found by CPU number
@@ -49,6 +52,20 @@ if [ $COLLECTION = 1 ]; then
 	# guest's RAM and is XnuDisk's disk (xnu.ko's disk=), the root XNU is told to mount.
 	rm -f "$W/hfs.img" "$W/disk.img"
 	truncate -s 48M "$W/hfs.img"; mkfs.hfsplus -v xnulinux "$W/hfs.img" >/dev/null
+	# /sbin/launchd: a static x86_64 Mach-O that writes a line and exits (no Darwin userland for x86 yet). Written into
+	# the volume through a loop device on this temp file, as scripts/mk-puredarwin-disk.sh writes its root: nothing of
+	# the host's is attached or mounted.
+	python3 "$D/mini-init.py" "$W/launchd"
+	M=$(mktemp -d)
+	${SUDO:-sudo} modprobe hfsplus
+	L=$(${SUDO:-sudo} losetup --show -f "$W/hfs.img")
+	${SUDO:-sudo} mount -t hfsplus -o rw "$L" "$M"
+	# /dev must exist before bsd_init mounts devfs on it (devfs_kernel_mount looks the mount point up in the root);
+	# /cores is where a coredump goes
+	${SUDO:-sudo} mkdir -p "$M/sbin" "$M/dev" "$M/cores" "$M/tmp"
+	${SUDO:-sudo} cp "$W/launchd" "$M/sbin/launchd"
+	${SUDO:-sudo} chmod 755 "$M/sbin/launchd"
+	sync; ${SUDO:-sudo} umount "$M"; ${SUDO:-sudo} losetup -d "$L"; rmdir "$M"
 	truncate -s 50M "$W/disk.img"
 	sgdisk -o -n 1:2048:0 -t 1:AF00 -c 1:xnulinux "$W/disk.img" >/dev/null
 	dd if="$W/hfs.img" of="$W/disk.img" bs=512 seek=2048 conv=notrunc status=none
@@ -75,4 +92,4 @@ ${SUDO:-sudo} cp "/boot/vmlinuz-$K" "$W/vmlinuz" && ${SUDO:-sudo} chmod a+r "$W/
 ${SUDO:-sudo} timeout 120 qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -nographic -no-reboot \
 	-kernel "$W/vmlinuz" -initrd "$W/initramfs.gz" -append "console=ttyS0 panic=-1 loglevel=7" | tee "$W/guest.log"
 grep -q 'x86world: all ok' "$W/guest.log"
-[ -z "$XK" ] || { grep -q 'xnu insmod rc=0' "$W/guest.log" && grep -q 'XNU code ran inside Linux' "$W/guest.log" && grep -q 'linux64: XNU x86_64 entered by xnu.ko' "$W/guest.log" && grep -q 'per-CPU data without %gs: cpu number 0x0000000000000000' "$W/guest.log" && grep -q 'cpu_this is this CPU.s data 0x0000000000000001' "$W/guest.log" && grep -q 'preemption level, disabled 0x0000000000000001' "$W/guest.log" && grep -q 'preemption level, enabled again 0x0000000000000000' "$W/guest.log" && grep -q 'current_thread() after setting it 0x0000000001234000' "$W/guest.log" && grep -q 'device tree accepted: /chosen found (kSuccess = 1) 0x0000000000000001' "$W/guest.log" && grep -q "kprintf: XNU's own, 42 ok 0x1122334455667788" "$W/guest.log" && grep -q "cpu_data_alloc(TRUE) returned the boot CPU's data 0x0000000000000001" "$W/guest.log" && grep -q 'mach_absolute_time counts up (1 = yes) 0x0000000000000001' "$W/guest.log" && grep -q 'kernel_startup_bootstrap returned' "$W/guest.log" && grep -q 'XNU PDPT entries installed 0x0000000000000005' "$W/guest.log" && grep -q "the same word, through the physical map 0x0123456789abcdef" "$W/guest.log" && grep -q 'written through the physical map, read through the wi.* 0xfedcba9876543210' "$W/guest.log" && grep -q 'Kernel virtual space from 0xffffff8000000000 to 0xffffffbffffff000' "$W/guest.log" && grep -q 'linux64: i386_vm_init returned' "$W/guest.log" && grep -q 'kprintf initialized: PE_kputc is' "$W/guest.log" && grep -q 'xnu\] version = Darwin Kernel Version' "$W/guest.log"  && grep -q 'linux64: processor_bootstrap returned' "$W/guest.log" && grep -q 'Scheduler: Default of dualq' "$W/guest.log" && grep -q 'IPC_PTHREAD_PRIORITY subsystem is initialized' "$W/guest.log" && grep -q 'Reallocated master cpu data' "$W/guest.log" && grep -q 'xnu\] CPU identification:' "$W/guest.log" && grep -q 'xnu\] fpu_state: AVX' "$W/guest.log" && grep -q 'xnu\] Kernel boot args:' "$W/guest.log" && if [ "$(od -An -tu4 -j12 -N4 "$XK" | tr -d ' ')" = 12 ]; then grep -q "kernel collection's chained fixups applied" "$W/guest.log" && grep -q "corecrypto: xnulinux's (Mbed TLS), self tests passed" "$W/guest.log" && grep -q 'ulock_initialize>thread_max' "$W/guest.log" && grep -q 'XnuDisk: 102400 blocks of 512 bytes' "$W/guest.log" && grep -q 'IOMediaBSDClient: media=xnulinux -> disk0s1' "$W/guest.log" && grep -q 'BSD root: disk0s1' "$W/guest.log" && grep -q 'hfs: mounted xnulinux on device' "$W/guest.log" && grep -q 'user mode is not hosted on x86 yet, so launchd cannot start' "$W/guest.log"; else grep -q 'a kernel of its own (MH_EXECUTE)' "$W/guest.log" && grep -q 'no crypto provider by EARLY_BOOT' "$W/guest.log"; fi && grep -q 'run ended by stage hook, r = 0x0000000000000001' "$W/guest.log" && grep -q 'xnu rmmod rc=0' "$W/guest.log"; }
+[ -z "$XK" ] || { grep -q 'xnu insmod rc=0' "$W/guest.log" && grep -q 'XNU code ran inside Linux' "$W/guest.log" && grep -q 'linux64: XNU x86_64 entered by xnu.ko' "$W/guest.log" && grep -q 'per-CPU data without %gs: cpu number 0x0000000000000000' "$W/guest.log" && grep -q 'cpu_this is this CPU.s data 0x0000000000000001' "$W/guest.log" && grep -q 'preemption level, disabled 0x0000000000000001' "$W/guest.log" && grep -q 'preemption level, enabled again 0x0000000000000000' "$W/guest.log" && grep -q 'current_thread() after setting it 0x0000000001234000' "$W/guest.log" && grep -q 'device tree accepted: /chosen found (kSuccess = 1) 0x0000000000000001' "$W/guest.log" && grep -q "kprintf: XNU's own, 42 ok 0x1122334455667788" "$W/guest.log" && grep -q "cpu_data_alloc(TRUE) returned the boot CPU's data 0x0000000000000001" "$W/guest.log" && grep -q 'mach_absolute_time counts up (1 = yes) 0x0000000000000001' "$W/guest.log" && grep -q 'kernel_startup_bootstrap returned' "$W/guest.log" && grep -q 'XNU PDPT entries installed 0x0000000000000005' "$W/guest.log" && grep -q "the same word, through the physical map 0x0123456789abcdef" "$W/guest.log" && grep -q 'written through the physical map, read through the wi.* 0xfedcba9876543210' "$W/guest.log" && grep -q 'Kernel virtual space from 0xffffff8000000000 to 0xffffffbffffff000' "$W/guest.log" && grep -q 'linux64: i386_vm_init returned' "$W/guest.log" && grep -q 'kprintf initialized: PE_kputc is' "$W/guest.log" && grep -q 'xnu\] version = Darwin Kernel Version' "$W/guest.log"  && grep -q 'linux64: processor_bootstrap returned' "$W/guest.log" && grep -q 'Scheduler: Default of dualq' "$W/guest.log" && grep -q 'IPC_PTHREAD_PRIORITY subsystem is initialized' "$W/guest.log" && grep -q 'Reallocated master cpu data' "$W/guest.log" && grep -q 'xnu\] CPU identification:' "$W/guest.log" && grep -q 'xnu\] fpu_state: AVX' "$W/guest.log" && grep -q 'xnu\] Kernel boot args:' "$W/guest.log" && if [ "$(od -An -tu4 -j12 -N4 "$XK" | tr -d ' ')" = 12 ]; then grep -q "kernel collection's chained fixups applied" "$W/guest.log" && grep -q "corecrypto: xnulinux's (Mbed TLS), self tests passed" "$W/guest.log" && grep -q 'ulock_initialize>thread_max' "$W/guest.log" && grep -q 'XnuDisk: 102400 blocks of 512 bytes' "$W/guest.log" && grep -q 'IOMediaBSDClient: media=xnulinux -> disk0s1' "$W/guest.log" && grep -q 'BSD root: disk0s1' "$W/guest.log" && 		grep -q 'hfs: mounted xnulinux on device' "$W/guest.log" && grep -q 'XNU enters user space (Ring 3)' "$W/guest.log" && grep -q 'linux64: ring 3 ran /sbin/launchd and made a system call' "$W/guest.log" && grep -q 'initproc failed to start' "$W/guest.log"; else grep -q 'a kernel of its own (MH_EXECUTE)' "$W/guest.log" && grep -q 'no crypto provider by EARLY_BOOT' "$W/guest.log"; fi && grep -q 'run ended by stage hook, r = 0x0000000000000001' "$W/guest.log" && grep -q 'xnu rmmod rc=0' "$W/guest.log"; }
