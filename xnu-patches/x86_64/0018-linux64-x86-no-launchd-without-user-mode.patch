@@ -1,0 +1,16 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index ffe7ce0..022f390 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1175,6 +1175,11 @@ bsd_utaskbootstrap(void)
+ 	thread_t thread;
+ 	struct uthread *ut;
+ 
++#if defined(LINUX64) && defined(__x86_64__)
++	/* the root is mounted; the first user task would run launchd, and x86 user mode (traps, the user address space) is not hosted */
++	panic("linux64: the root is mounted; user mode is not hosted on x86 yet, so launchd cannot start");
++#endif
++
+ 	/*
+ 	 * Clone the bootstrap process from the kernel process, without
+ 	 * inheriting either task characteristics or memory from the kernel;

@@ -102,6 +102,8 @@ prelink info XNU's `OSKext` reads):
   it does not override is checked against the superclass's.
 
 `scripts/kclink/kccompare.py` compares two collections (pointers decoded, each kext's bytes, the prelink info).
+`scripts/kclink/kclink_x86.py` links the x86_64 port's collection from a lone kernel and x86_64 objects, with no template
+(`docs/x86_64-port.md`, `0014`).
 
 ## Not done yet
 

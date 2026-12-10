@@ -1,0 +1,130 @@
+diff --git a/osfmk/i386/cpuid.c b/osfmk/i386/cpuid.c
+index 7460cfa..23378d5 100644
+--- a/osfmk/i386/cpuid.c
++++ b/osfmk/i386/cpuid.c
+@@ -656,10 +656,16 @@ cpuid_set_generic_info(i386_cpu_info_t *info_p)
+ 	 * and bracket this with the approved procedure for reading the
+ 	 * the microcode version number a.k.a. signature a.k.a. BIOS ID
+ 	 */
++#if defined(LINUX64)
++	/* hosted: the MSR is Linux's (the microcode revision is not XNU's to read this way) */
++	cpuid_fn(1, reg);
++	info_p->cpuid_microcode_version = 0;
++#else
+ 	wrmsr64(MSR_IA32_BIOS_SIGN_ID, 0);
+ 	cpuid_fn(1, reg);
+ 	info_p->cpuid_microcode_version =
+ 	    (uint32_t) (rdmsr64(MSR_IA32_BIOS_SIGN_ID) >> 32);
++#endif
+ 	info_p->cpuid_signature = reg[eax];
+ 	info_p->cpuid_stepping  = bitfield32(reg[eax], 3, 0);
+ 	info_p->cpuid_model     = bitfield32(reg[eax], 7, 4);
+@@ -957,12 +963,26 @@ cpuid_set_info(void)
+ 	cpuid_set_generic_info(info_p);
+ 
+ 	/* verify we are running on a supported CPU */
++#if defined(LINUX64)
++	/*
++	 * Hosted by xnu.ko: the host's CPU is whatever Linux runs on, newer than XNU's table of families (it ends at Comet
++	 * Lake). An Intel CPU it does not know is taken as the newest family it does, where hardware XNU would stop.
++	 */
++	if (strncmp(CPUID_VID_INTEL, info_p->cpuid_vendor,
++	    min(strlen(CPUID_STRING_UNKNOWN) + 1, sizeof(info_p->cpuid_vendor)))) {
++		panic("Unsupported CPU");
++	}
++	if (cpuid_set_cpufamily(info_p) == CPUFAMILY_UNKNOWN) {
++		info_p->cpuid_cpufamily = CPUFAMILY_INTEL_COMETLAKE;
++	}
++#else
+ 	if ((strncmp(CPUID_VID_INTEL, info_p->cpuid_vendor,
+ 	    min(strlen(CPUID_STRING_UNKNOWN) + 1,
+ 	    sizeof(info_p->cpuid_vendor)))) ||
+ 	    (cpuid_set_cpufamily(info_p) == CPUFAMILY_UNKNOWN)) {
+ 		panic("Unsupported CPU");
+ 	}
++#endif
+ 
+ 	info_p->cpuid_cpu_type = CPU_TYPE_X86;
+ 
+diff --git a/osfmk/i386/pcb_native.c b/osfmk/i386/pcb_native.c
+index 1cbb630..bf244fb 100644
+--- a/osfmk/i386/pcb_native.c
++++ b/osfmk/i386/pcb_native.c
+@@ -194,8 +194,11 @@ static const struct cpu_lbrs nhm_cpu_lbrs = {
+ void
+ i386_lbr_disable(void)
+ {
++#if !defined(LINUX64)
+ 	/* Enable LBRs */
+ 	wrmsr64(MSR_IA32_DEBUGCTLMSR, rdmsr64(MSR_IA32_DEBUGCTLMSR) & ~DEBUGCTL_LBR_ENA);
++#endif
++	/* hosted by xnu.ko: IA32_DEBUGCTL is Linux's (its perf and the host's debugger); XNU does not collect branch records */
+ }
+ 
+ /*
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 48f9405..250e5d5 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1253,6 +1253,23 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ {
+ #pragma clang diagnostic pop
+ 
++#if defined(LINUX64) && defined(__x86_64__)
++	{
++		/* hosted by xnu.ko: the panic ends the run, with its message, in the host's log (osfmk/x86_64/linux64.c) */
++		extern void linux64_report_panic(const char *, unsigned long) __attribute__((noreturn));
++		static char linux64_panic_buf[512];
++		const char *msg = panic_format_str;
++		if (panic_args != NULL && panic_format_str != NULL) {
++			va_list ap;
++			va_copy(ap, *panic_args);
++			vsnprintf(linux64_panic_buf, sizeof(linux64_panic_buf), panic_format_str, ap);
++			va_end(ap);
++			msg = linux64_panic_buf;
++		}
++		linux64_report_panic(msg, panic_caller);
++	}
++#endif
++
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+ 	read_lbr();
+ #endif
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index f34fa67..f6fc60b 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -69,6 +69,15 @@ linux64_forbidden(const char *what, uintptr_t arg)
+ 	}
+ }
+ 
++void
++linux64_report_panic(const char *msg, unsigned long caller)
++{
++	linux64_call2(LINUX64_CALL_PANIC, (unsigned long)msg, caller);
++	for (;;) {
++		__asm__ volatile ("pause");
++	}
++}
++
+ static void
+ say(const char *s)
+ {
+@@ -131,6 +140,7 @@ linux64_kprintf_check(void)
+ 	kprintf("kprintf: XNU's own, %d %s 0x%llx\n", 42, "ok", 0x1122334455667788ULL);
+ }
+ 
++extern void kernel_startup_bootstrap(void);
+ extern void pal_i386_init(void);
+ extern void tsc_init(void);
+ extern void rtclock_early_init(void);
+@@ -230,6 +240,9 @@ linux64_x86_init(void *arg)
+ 		linux64_platform_check((const struct linux64_x86_boot *)arg);
+ 		linux64_kprintf_check();
+ 		linux64_clock_check();
++		say("linux64: kernel_startup_bootstrap...\n");
++		kernel_startup_bootstrap();
++		say("linux64: kernel_startup_bootstrap returned\n");
+ 	}
+ 	linux64_call2(LINUX64_CALL_HALT, 0, 0);
+ }

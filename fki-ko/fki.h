@@ -95,7 +95,8 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
  * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. A foreign kernel may
- * own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush: of every CPU,
+ * or of this one only when called with interrupts off, by the foreign kernel from its own context, as its range's only user).
  */
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);

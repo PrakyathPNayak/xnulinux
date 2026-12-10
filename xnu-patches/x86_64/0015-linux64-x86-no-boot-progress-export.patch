@@ -1,0 +1,12 @@
+diff --git a/osfmk/kern/Makefile b/osfmk/kern/Makefile
+index f295db6..1c856dd 100644
+--- a/osfmk/kern/Makefile
++++ b/osfmk/kern/Makefile
+@@ -138,7 +138,6 @@ PRIVATE_EXPORT_FILES = \
+ 
+ 
+ XNU_ONLY_EXPORTS = \
+-	boot_progress.h \
+ 	arcade.h \
+ 	btlog.h \
+ 	cpc.h \

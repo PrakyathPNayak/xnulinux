@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Mach-O reading and writing for kclink: images inside a buffer (a kernel, a kernel collection's fileset entries, kext
 objects), their load commands, segments, sections and symbols, and the chained fixups of a kernel collection
-(DYLD_CHAINED_PTR_64_KERNEL_CACHE) and of a kernel linked with threaded rebases (__TEXT,__thread_starts).
+(DYLD_CHAINED_PTR_64_KERNEL_CACHE on arm64, DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE on x86_64) and of a kernel linked with
+threaded rebases (__TEXT,__thread_starts).
 
 Formats as <mach-o/loader.h>, <mach-o/nlist.h>, <mach-o/fixup-chains.h> and <mach-o/arm64/reloc.h> define them."""
 import hashlib
@@ -10,6 +11,7 @@ import struct
 MH_MAGIC_64 = 0xfeedfacf
 MH_OBJECT, MH_EXECUTE, MH_KEXT_BUNDLE, MH_FILESET = 0x1, 0x2, 0xb, 0xc
 CPU_TYPE_ARM64 = 0x0100000c
+CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL = 0x01000007, 3
 LC_SYMTAB, LC_UNIXTHREAD, LC_DYSYMTAB, LC_SEGMENT_64, LC_UUID = 0x2, 0x5, 0xb, 0x19, 0x1b
 LC_SEGMENT_SPLIT_INFO, LC_FUNCTION_STARTS, LC_DATA_IN_CODE = 0x1e, 0x26, 0x29
 LC_DYLD_CHAINED_FIXUPS, LC_FILESET_ENTRY = 0x80000034, 0x80000035
@@ -173,10 +175,16 @@ def corecrypto_loaded_sha256(buf):
         digest.update(bytes(seg.filesize - on_disk))
     return digest.hexdigest()
 
-# Chained fixups of a kernel collection: DYLD_CHAINED_PTR_64_KERNEL_CACHE, 4-byte stride
+# Chained fixups of a kernel collection, one layout in two formats:
 #   target:30 (offset from the collection's header)  cacheLevel:2  diversity:16  addrDiv:1  key:2  next:12  isAuth:1
+# DYLD_CHAINED_PTR_64_KERNEL_CACHE (arm64) counts `next` in 4-byte steps, DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE in bytes
+# and signs nothing. A page has one chain (XNU's kernel_collection_slide does not walk several starts in a page), so a
+# page is at most 4096 strides: 16K on arm64, 4K on x86_64.
 PTR_64_KERNEL_CACHE = 8
+PTR_X86_64_KERNEL_CACHE = 11
 KC_PAGE = 0x4000
+X86_KC_PAGE = 0x1000
+STRIDE = {PTR_64_KERNEL_CACHE: 4, PTR_X86_64_KERNEL_CACHE: 1}
 
 
 class Fixup:
@@ -209,7 +217,7 @@ def kc_encode(target, key, div, addr_div, nxt):
     return v
 
 
-def kc_read_fixups(buf, header_va, top_segments):
+def kc_read_fixups(buf, header_va, top_segments, fmt=PTR_64_KERNEL_CACHE):
     """{offset from the collection's header: Fixup(target address)} of a collection's LC_DYLD_CHAINED_FIXUPS (only its
     own pointers, cacheLevel 0)."""
     img = Image(buf)
@@ -227,9 +235,9 @@ def kc_read_fixups(buf, header_va, top_segments):
         so = struct.unpack_from('<I', buf, s + 4 + 4 * i)[0]
         if not so:
             continue
-        _, page_size, fmt, seg_off, _, page_count = struct.unpack_from('<IHHQIH', buf, s + so)
-        if fmt != PTR_64_KERNEL_CACHE:
-            raise ValueError(f'chained pointer format {fmt} (expected {PTR_64_KERNEL_CACHE})')
+        _, page_size, seg_fmt, seg_off, _, page_count = struct.unpack_from('<IHHQIH', buf, s + so)
+        if seg_fmt != fmt:
+            raise ValueError(f'chained pointer format {seg_fmt} (expected {fmt})')
         for p in range(page_count):
             start = struct.unpack_from('<H', buf, s + so + 22 + 2 * p)[0]
             if start == 0xffff:
@@ -244,20 +252,25 @@ def kc_read_fixups(buf, header_va, top_segments):
                 out[loc] = Fixup(header_va + target, key, div, addr_div)
                 if not nxt:
                     break
-                loc += nxt * 4
+                loc += nxt * STRIDE[fmt]
     return out
 
 
-def kc_write_fixups(out, header_va, top_segments, fixups):
+def kc_write_fixups(out, header_va, top_segments, fixups, fmt=PTR_64_KERNEL_CACHE, page=KC_PAGE):
     """Writes every pointer of `fixups` ({offset: Fixup}) into `out` (the collection's bytes, file offset == offset from
-    the header) as DYLD_CHAINED_PTR_64_KERNEL_CACHE chains, and returns the LC_DYLD_CHAINED_FIXUPS payload.
+    the header) as chains of format `fmt` in pages of `page` bytes, and returns the LC_DYLD_CHAINED_FIXUPS payload.
     `top_segments`: the collection's segments in load-command order, [(name, offset, size)]."""
+    stride = STRIDE[fmt]
+    if page > 4096 * stride:
+        raise ValueError(f'{page:#x}-byte pages: a chain cannot reach across one')
     per_seg = [[] for _ in top_segments]
     locs = sorted(fixups)
     si = 0
     for loc in locs:
-        if loc & 3:
+        if loc % stride:
             raise ValueError(f'misaligned pointer at {loc:#x}')
+        if fmt == PTR_X86_64_KERNEL_CACHE and fixups[loc].key is not None:
+            raise ValueError(f'a signed pointer at {loc:#x} in an x86_64 collection')
         while si < len(top_segments) and loc >= top_segments[si][1] + top_segments[si][2]:
             si += 1
         if si == len(top_segments) or loc < top_segments[si][1]:
@@ -268,18 +281,18 @@ def kc_write_fixups(out, header_va, top_segments, fixups):
         if not seglocs:
             seg_infos.append(None)
             continue
-        page_count = (seg_size + KC_PAGE - 1) // KC_PAGE
+        page_count = (seg_size + page - 1) // page
         starts = [0xffff] * page_count
         for j, loc in enumerate(seglocs):
-            page = (loc - seg_off) // KC_PAGE
-            if starts[page] == 0xffff:
-                starts[page] = (loc - seg_off) % KC_PAGE
+            pg = (loc - seg_off) // page
+            if starts[pg] == 0xffff:
+                starts[pg] = (loc - seg_off) % page
             nxt = 0
-            if j + 1 < len(seglocs) and (seglocs[j + 1] - seg_off) // KC_PAGE == page:
-                nxt = (seglocs[j + 1] - loc) // 4
+            if j + 1 < len(seglocs) and (seglocs[j + 1] - seg_off) // page == pg:
+                nxt = (seglocs[j + 1] - loc) // stride
             f = fixups[loc]
             struct.pack_into('<Q', out, loc, kc_encode(f.target - header_va, f.key, f.div, f.addr_div, nxt))
-        seg_infos.append(struct.pack('<IHHQIH', 22 + 2 * page_count, KC_PAGE, PTR_64_KERNEL_CACHE, seg_off, 0,
+        seg_infos.append(struct.pack('<IHHQIH', 22 + 2 * page_count, page, fmt, seg_off, 0,
                                      page_count) + struct.pack(f'<{page_count}H', *starts))
     # dyld_chained_fixups_header, dyld_chained_starts_in_image, dyld_chained_starts_in_segment (8-byte aligned)
     image = bytearray(struct.pack('<I', len(top_segments)) + b'\0' * 4 * len(top_segments))

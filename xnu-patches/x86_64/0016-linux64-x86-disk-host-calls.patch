@@ -1,0 +1,50 @@
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index a0c799a..5ac0bee 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -204,6 +204,45 @@ linux64_random(void *buf, unsigned long len)
+ 	linux64_call2(LINUX64_CALL_RANDOM, (unsigned long)buf, len);
+ }
+ 
++/*
++ * The system disk (kexts/XnuDisk): xnu.ko's file, read and written in Linux context through the kext's bounce buffer.
++ * Its size in bytes (0: none), `length` bytes at `offset` (bytes moved, or a negative errno), and what was written to
++ * stable storage (0, or a negative errno). See linux64_host.c in the arm64 series (xnu-patches/0002).
++ */
++uint64_t
++linux64_disk_size(void)
++{
++	uint64_t size = 0;
++
++	if (linux64_hook != 0) {
++		linux64_call2(LINUX64_CALL_DISK_SIZE, (unsigned long)&size, 0);
++	}
++	return size;
++}
++
++long
++linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset)
++{
++	struct linux64_rw_req q = { .write = (uint64_t)write, .off = offset, .len = length, .buf = buffer, .result = -6 };
++
++	if (linux64_hook == 0) {
++		return -6;
++	}
++	linux64_call2(LINUX64_CALL_DISK_RW, (unsigned long)&q, 0);
++	return (long)q.result;
++}
++
++long
++linux64_disk_sync(void)
++{
++	int64_t result = -6;
++
++	if (linux64_hook != 0) {
++		linux64_call2(LINUX64_CALL_DISK_SYNC, (unsigned long)&result, 0);
++	}
++	return (long)result;
++}
++
+ /*
+  * XNU wants a crypto provider from EARLY_BOOT on (vm_map_store_crypto_init, read_random's PRNG): the corecrypto kext, which
+  * PE_init_iokit starts before EARLY_BOOT as a kernel external component. A kernel booted without it (a lone MH_EXECUTE, or

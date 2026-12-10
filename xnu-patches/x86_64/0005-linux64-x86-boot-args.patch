@@ -1,0 +1,70 @@
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index fcb0bf4..56fcfe9 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -18,6 +18,10 @@
+ #include <linux64/linux64_abi.h>
+ #include <mach/mach_types.h>
+ #include <i386/cpu_data.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/i386/boot.h>
++#include <libsa/string.h>
+ 
+ unsigned long linux64_hook;			/* set by xnu.ko to its upcall before the entry runs */
+ unsigned long linux64_slide;			/* the slide xnu.ko applied (0: the kernel runs where it is linked) */
+@@ -116,22 +120,51 @@ linux64_percpu_check(void)
+ 	CPU_DATA()->cpu_active_thread = was;
+ }
+ 
++/*
++ * XNU's boot_args from what xnu.ko says (where the booter fills them on hardware), then PE_init_platform(FALSE): the same
++ * call vstart makes, which reads the device tree at deviceTreeP and sets the platform's defaults. Whether the tree is
++ * what XNU takes is shown by looking up "/chosen" in it.
++ */
++static boot_args linux64_boot_args;
++
++static void
++linux64_platform_check(const struct linux64_x86_boot *b)
++{
++	DTEntry chosen;
++	boot_args *ba = &linux64_boot_args;
++
++	bzero(ba, sizeof(*ba));
++	ba->Revision = 1;
++	ba->Version = 2;
++	ba->efiMode = 64;
++	strlcpy(ba->CommandLine, b->cmdline, sizeof(ba->CommandLine));
++	ba->kaddr = (uint32_t)b->image_pa;
++	ba->ksize = (uint32_t)b->image_size;
++	ba->deviceTreeP = (uint32_t)b->dt_pa;
++	ba->deviceTreeLength = (uint32_t)b->dt_len;
++	ba->PhysicalMemorySize = b->mem_size;
++	say_kv("boot_args: kernel at", ba->kaddr);
++	say_kv("boot_args: device tree at", ba->deviceTreeP);
++	PE_init_platform(FALSE, ba);
++	say_kv("device tree accepted: /chosen found (kSuccess = 1)", (unsigned long)SecureDTLookupEntry(NULL, "/chosen", &chosen));
++}
++
+ /*
+  * The entry xnu.ko runs, with interrupts and preemption off on a Linux stack, on Linux's CPU 0. The machine layer does
+- * not exist yet beyond finding the per-CPU data: it checks that, and ends the run.
++ * not exist yet beyond finding the per-CPU data and the platform: it checks those, and ends the run.
+  */
+ void
+-linux64_x86_init(void *boot_args)
++linux64_x86_init(void *arg)
+ {
+ 	unsigned eax, ebx, ecx, edx;
+ 
+-	(void)boot_args;
+ 	say("linux64: XNU x86_64 entered by xnu.ko\n");
+ 	__asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
+ 	if (!(ecx & (1u << 22))) {
+ 		say("linux64: this CPU has no RDPID: XNU's per-CPU data cannot be found\n");
+ 	} else {
+ 		linux64_percpu_check();
++		linux64_platform_check((const struct linux64_x86_boot *)arg);
+ 	}
+ 	linux64_call2(LINUX64_CALL_HALT, 0, 0);
+ }

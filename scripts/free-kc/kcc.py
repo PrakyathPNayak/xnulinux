@@ -15,6 +15,9 @@ configuration from it (HFS, IOStorageFamily's virtual methods); the code is the 
 
 Objects (named after their path below the current directory) and OUTDIR/objects.json, the list scripts/kclink/kclink.py
 --native reads.
+
+The kernel is the arm64e one of macOS-DroidVM's tree (DVM) unless KCC_TREE names another build's object tree (its compile
+records, as for the x86_64 port's kernel), with KCC_XNU its XNU source and KERNEL_FRAMEWORK its Kernel.framework.
 """
 import argparse, json, os, subprocess, sys
 from pathlib import Path
@@ -22,7 +25,8 @@ from concurrent.futures import ThreadPoolExecutor
 DVM = Path(os.environ.get('DVM', Path.home() / 'w/dvm'))
 NETINC = Path(os.environ.get('NETINC', Path(__file__).resolve().parents[2] / 'build/netinc'))   # TargetConditionals.h (vm-xnu-rebuild.sh)
 KF = Path(os.environ.get('KERNEL_FRAMEWORK', DVM / 'out/x12377/build/xnu/k27h-dst/System/Library/Frameworks/Kernel.framework/Versions/A'))
-tree = DVM / 'out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837'
+tree = Path(os.environ.get('KCC_TREE', DVM / 'out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837'))
+XNU_SRC = Path(os.environ.get('KCC_XNU', DVM / 'out/k27/xnu'))
 p = argparse.ArgumentParser()
 p.add_argument('out'); p.add_argument('sources', nargs='+')
 p.add_argument('-I', dest='inc', action='append', default=[]); p.add_argument('-D', dest='defs', action='append', default=[])
@@ -62,7 +66,7 @@ def one(src):
     # the kext's own headers first (they may shadow the kernel's copies of the same family headers)
     extra = [f'-I{d}' for d in a.inc] + [f'-D{d}' for d in a.defs] + a.cflag + (a.cxxflag if kind == 'cpp' else []) + ['-w'] + [x for d in a.after for x in ('-idirafter', d)]
     if a.kext_view:   # the kernel's own include paths are gone: the headers a kext builds against (Kernel.framework of this kernel)
-        extra += [f'-I{KF}/PrivateHeaders', f'-I{KF}/Headers', '-idirafter', str(DVM / 'out/k27/xnu/EXTERNAL_HEADERS'), '-idirafter', str(NETINC), '-D__startup_func=', '-DDRIVER_PRIVATE', '-DNeXT']
+        extra += [f'-I{KF}/PrivateHeaders', f'-I{KF}/Headers', '-idirafter', str(XNU_SRC / 'EXTERNAL_HEADERS'), '-idirafter', str(NETINC), '-D__startup_func=', '-DDRIVER_PRIVATE', '-DNeXT']
     cmd[1:1] = extra
     env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-error')
     res = subprocess.run(cmd, cwd=r['directory'], capture_output=True, text=True, env=env)

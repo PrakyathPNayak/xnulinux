@@ -47,7 +47,13 @@ void xc_test_alloc(void *p, size_t bytes);
 void xc_test_free(void *p, size_t bytes);
 #else
 #include <kern/debug.h>
+#if defined(__x86_64__)
+/* x86_64: the call to the host is the kernel's (osfmk/x86_64/linux64.c); the kext links to it */
+extern unsigned long linux64_hook;
+extern void linux64_random(void *buf, unsigned long len);
+#else
 #include <linux64/linux64.h>
+#endif
 #define xc_panic(...) panic(__VA_ARGS__)
 /* the host's generator (Linux's get_random_bytes), through LINUX64_CALL_RANDOM */
 static inline void

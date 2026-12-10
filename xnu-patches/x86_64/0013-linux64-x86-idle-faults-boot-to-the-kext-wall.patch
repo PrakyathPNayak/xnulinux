@@ -1,0 +1,226 @@
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index 4b1e8a9..5e5bb2d 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -579,6 +579,16 @@ trust_cache_runtime_init(void)
+ 	allow_legacy_caches = true;
+ #endif
+ 
++#if defined(LINUX64)
++	/*
++	 * Hosted without the AppleImage4 and AMFI kexts that register img4if and amfi: there is no trust cache to set up until
++	 * a kernel collection brings them.
++	 */
++	if (img4if == NULL || amfi == NULL) {
++		printf("linux64: no image4/AMFI interface, trust cache runtime skipped\n");
++		return;
++	}
++#endif
+ 	/* Image4 interface needs to be available */
+ 	if (img4if == NULL) {
+ 		panic("image4 interface not available");
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 76555f6..121766f 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2361,6 +2361,20 @@ IOPanicPlatform::start(IOService * provider)
+ 		platform_name = provider->getName();
+ 	}
+ 
++#if defined(LINUX64)
++	/*
++	 * Hosted by xnu.ko, without a platform kext: the generic IOPlatformExpert stands in as the platform driver, so matching
++	 * and the users of gIOPlatform can go on (as on arm64).
++	 */
++	IOLog("linux64: no platform driver for \"%s\", using the generic IOPlatformExpert\n", platform_name);
++	if (!IOPlatformExpert::start(provider)) {
++		return false;
++	}
++	registerService();
++	/* the CPU count, which AppleACPIPlatform reports from the ACPI tables on a Mac: the host runs XNU on one CPU */
++	ml_set_max_cpus(1);
++	return true;
++#endif
+ 	panic("Unable to find driver for this platform: \"%s\".",
+ 	    platform_name);
+ 
+diff --git a/osfmk/i386/pmCPU.c b/osfmk/i386/pmCPU.c
+index bb1900a..911ae16 100644
+--- a/osfmk/i386/pmCPU.c
++++ b/osfmk/i386/pmCPU.c
+@@ -102,6 +102,11 @@ uint32_t        idle_entry_timer_processing_hdeadline_threshold = 5000000;
+ void
+ machine_idle(void)
+ {
++#if defined(LINUX64)
++	extern void linux64_idle(void);
++	linux64_idle();
++	return;
++#endif
+ 	cpu_data_t              *my_cpu         = current_cpu_datap();
+ 	__unused uint32_t       cnum = my_cpu->cpu_number;
+ 	uint64_t                ctime, rtime, itime;
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 2f6cbcb..11ee144 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -29,6 +29,15 @@
+ #include <libkern/crypto/register_crypto.h>
+ #include <libkern/crypto/rand.h>
+ #include <prng/random.h>
++#include <i386/rtclock_protos.h>
++#include <i386/cpu_topology.h>
++#include <i386/cpu_threads.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <i386/pal_native.h>
++#include <i386/trap.h>
++#include <vm/vm_map.h>
++#include <vm/vm_fault.h>
+ #include <corecrypto/cckprng.h>
+ #include <corecrypto/ccdigest.h>
+ #include <corecrypto/ccsha2.h>
+@@ -298,6 +307,85 @@ static const struct cckprng_funcs linux64_prng_funcs = {
+ };
+ static uint64_t linux64_prng_ctx[8];
+ 
++/*
++ * A kernel page fault (linux64_fault_tramp): what kernel_trap() does for T_PAGE_FAULT. One vm_fault in the kernel map
++ * resolves it or it is XNU's panic. User addresses and the copyio recovery come with user mode.
++ */
++/* what xnu.ko's fault hook leaves for linux64_fault_tramp: address, error code, rip */
++struct linux64_fault_record {
++	uint64_t far;
++	uint64_t error_code;
++	uint64_t rip;
++} linux64_fault_info;
++
++void
++linux64_kernel_fault(uintptr_t vaddr, uint32_t error_code, uintptr_t rip)
++{
++	vm_prot_t prot = VM_PROT_READ;
++	kern_return_t kr;
++
++	if (error_code & T_PF_WRITE) {
++		prot |= VM_PROT_WRITE;
++	}
++	if (error_code & T_PF_EXECUTE) {
++		prot |= VM_PROT_EXECUTE;
++	}
++	if (vaddr < VM_MIN_KERNEL_ADDRESS || (error_code & T_PF_RSVD)) {
++		panic("linux64: kernel page fault at 0x%lx, error 0x%x, rip 0x%lx: no kernel mapping can resolve it", vaddr, error_code, rip);
++	}
++	kr = vm_fault(kernel_map, vm_map_trunc_page(vaddr, PAGE_MASK), prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
++	if (kr != KERN_SUCCESS) {
++		panic("linux64: kernel page fault at 0x%lx, error 0x%x, rip 0x%lx: vm_fault returned %d", vaddr, error_code, rip, kr);
++	}
++}
++
++/*
++ * XNU's timers, polled (rtc_timer_linux64 programs no hardware): when the CPU's deadline has passed, run what the local APIC
++ * timer's interrupt would, on a made-up kernel-mode interrupt frame. Called with interrupts off.
++ */
++void
++linux64_timer_poll(void)
++{
++	x86_lcpu_t *l = x86_lcpu();
++	uint64_t deadline = l->rtcDeadline;
++	x86_saved_state_t st;
++
++	if (deadline == 0 || deadline == EndOfAllTime || mach_absolute_time() < deadline) {
++		return;
++	}
++	bzero(&st, sizeof(st));
++	st.flavor = x86_SAVED_STATE64;
++	st.ss_64.isf.cs = KERNEL64_CS;
++	st.ss_64.isf.rip = (uint64_t)__builtin_return_address(0);
++	l->rtcDeadline = EndOfAllTime;	/* timer_intr() sets the next one through setPop() */
++	disable_preemption();
++	(void)rtclock_intr(&st);
++	enable_preemption();
++}
++
++/*
++ * machine_idle(), hosted: with no timer hardware, XNU idles by letting Linux run until its next deadline (the host sleeps
++ * at most 20 ms), then runs the timers that are due. Entered with interrupts off, left with them on, as machine_idle() is.
++ */
++void
++linux64_idle(void)
++{
++	static volatile unsigned int no_ipi;	/* x86 has no IPIs yet: nothing to wake the idle CPU early */
++	uint64_t deadline = x86_lcpu()->rtcDeadline, now = mach_absolute_time();
++	unsigned long ns;
++
++	if (deadline == 0 || deadline == EndOfAllTime) {
++		ns = 20000000;
++	} else if (deadline <= now) {
++		ns = 0;
++	} else {
++		ns = (unsigned long)(deadline - now);
++	}
++	linux64_call2(LINUX64_CALL_IDLE, ns, (unsigned long)&no_ipi);
++	linux64_timer_poll();
++	pal_sti();
++}
++
+ /* XNU's kernel PDPT has a new entry (pmap_expand_pdpt): the host installs it in the PDPT the hardware walks */
+ void
+ linux64_pdpt_changed(void)
+diff --git a/osfmk/x86_64/machine_routines_asm.s b/osfmk/x86_64/machine_routines_asm.s
+index 885b5f0..d9e0dda 100644
+--- a/osfmk/x86_64/machine_routines_asm.s
++++ b/osfmk/x86_64/machine_routines_asm.s
+@@ -266,3 +266,53 @@ Entry(__vmxoff)
+ Entry(do_mfence)
+ 	mfence
+ 	ret
++
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: a page fault in XNU's text is taken by Linux, not XNU (the IDT is Linux's). xnu.ko's fault hook (FKI)
++ * records the address, error code and rip in linux64_fault_info and returns from the exception into here, with the faulting
++ * context's registers and stack untouched (nothing below its rsp is free while Linux handles the fault). This makes the
++ * return slot a trap entry would have pushed, keeps every register and the FP state, runs vm_fault on the faulting thread's
++ * stack (it may block, and the thread may switch), and returns to the instruction that faulted.
++ */
++Entry(linux64_fault_tramp)
++	subq	$8, %rsp
++	pushq	%rax
++	movq	EXT(linux64_fault_info)+16(%rip), %rax
++	movq	%rax, 8(%rsp)			/* the return slot: the faulting rip */
++	popq	%rax
++	pushq	%rax
++	pushq	%rcx
++	pushq	%rdx
++	pushq	%rsi
++	pushq	%rdi
++	pushq	%r8
++	pushq	%r9
++	pushq	%r10
++	pushq	%r11
++	pushfq
++	pushq	%rbp
++	movq	%rsp, %rbp
++	movq	EXT(linux64_fault_info)(%rip), %rdi	/* the address, before anything can fault again */
++	movl	EXT(linux64_fault_info)+8(%rip), %esi	/* the error code */
++	movq	EXT(linux64_fault_info)+16(%rip), %rdx	/* the faulting rip */
++	subq	$512 + 16, %rsp
++	andq	$-16, %rsp
++	fxsave64 (%rsp)
++	cld
++	call	EXT(linux64_kernel_fault)
++	fxrstor64 (%rsp)
++	movq	%rbp, %rsp
++	popq	%rbp
++	popfq
++	popq	%r11
++	popq	%r10
++	popq	%r9
++	popq	%r8
++	popq	%rdi
++	popq	%rsi
++	popq	%rdx
++	popq	%rcx
++	popq	%rax
++	ret					/* the faulting instruction */
++#endif

@@ -1,0 +1,332 @@
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+index 350cd0c..e124c38 100644
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -666,7 +666,14 @@ i386_slide_and_rebase_image(uintptr_t kstart_addr)
+ 	 * rebase/slide all the kexts in the collection
+ 	 * (EFI should have already rebased the kernel)
+ 	 */
++#if defined(LINUX64)
++	/* a chain XNU cannot walk (several starts in a page, an unknown pointer format) leaves raw chain words as pointers */
++	if (kernel_collection_slide(kc_mh, (const void **) (void *)collection_base_pointers) != 0) {
++		panic("linux64: the kernel collection's chained fixups cannot be applied");
++	}
++#else
+ 	kernel_collection_slide(kc_mh, (const void **) (void *)collection_base_pointers);
++#endif
+ 
+ 
+ 	/*
+@@ -677,6 +684,18 @@ i386_slide_and_rebase_image(uintptr_t kstart_addr)
+ 	    NULL, NULL, NULL, NULL, NULL, NULL, &kc_highest_nonlinkedit_vmaddr);
+ }
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko, which places a kernel collection at its link addresses and starts the kernel without vstart: what
++ * vstart does with the booter's KC_hdrs_vaddr. The kernel is not slid; its kexts' pointers are chained fixups.
++ */
++void
++linux64_kc_init(uintptr_t kc_header)
++{
++	i386_slide_and_rebase_image(kc_header);
++}
++#endif
++
+ /*
+  * vstart() is called in the natural mode (64bit for K64, 32 for K32)
+  * on a set of bootstrap pagetables which use large, 2MB pages to map
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 11ee144..a0c799a 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -26,8 +26,6 @@
+ #include <i386/proc_reg.h>
+ #include <i386/machine_routines.h>
+ #include <i386/pmap.h>
+-#include <libkern/crypto/register_crypto.h>
+-#include <libkern/crypto/rand.h>
+ #include <prng/random.h>
+ #include <i386/rtclock_protos.h>
+ #include <i386/cpu_topology.h>
+@@ -38,9 +36,13 @@
+ #include <i386/trap.h>
+ #include <vm/vm_map.h>
+ #include <vm/vm_fault.h>
+-#include <corecrypto/cckprng.h>
+-#include <corecrypto/ccdigest.h>
+-#include <corecrypto/ccsha2.h>
++#include <console/serial_protos.h>
++#include <libkern/crypto/crypto_internal.h>
++#include <libkern/kernel_mach_header.h>
++#include <mach-o/loader.h>
++
++extern bool serial_console_enabled;	/* osfmk/console: what i386_init sets for a serial= boot-arg */
++extern int disableConsoleOutput;
+ 
+ unsigned long linux64_hook;			/* set by xnu.ko to its upcall before the entry runs */
+ unsigned long linux64_slide;			/* the slide xnu.ko applied (0: the kernel runs where it is linked) */
+@@ -195,117 +197,28 @@ linux64_clock_check(void)
+ 	say_kv("mach_absolute_time, ns (the clock starts at zero)", t3);
+ }
+ 
+-/*
+- * The corecrypto provider is a kext (Apple's, from the kernelcache) and no kext is loaded yet, but kmem's random numbers are
+- * wanted at EARLY_BOOT (vm_map_store_crypto_init). This provider has those and nothing else, backed by the host's
+- * generator, and SHA-256 and SHA-512 from the kernel's built-in corecrypto; a caller of any other function finds it null.
+- */
+-static void
+-linux64_random_generate(crypto_random_ctx_t ctx, void *random, size_t random_size)
+-{
+-	(void)ctx;
+-	linux64_call2(LINUX64_CALL_RANDOM, (unsigned long)random, random_size);
+-}
+-
+-static void
+-linux64_random_uniform(crypto_random_ctx_t ctx, uint64_t bound, uint64_t *random)
+-{
+-	/* rejection sampling: the largest multiple of bound below 2^64 keeps the result uniform */
+-	uint64_t r, limit = bound ? UINT64_MAX - (UINT64_MAX % bound) : 0;
+-	do {
+-		linux64_random_generate(ctx, &r, sizeof(r));
+-	} while (bound && r >= limit);
+-	*random = bound ? r % bound : r;
+-}
+-
+-static size_t
+-linux64_random_kmem_ctx_size(void)
+-{
+-	return sizeof(uint64_t);
+-}
+-
+-static void
+-linux64_random_kmem_init(crypto_random_ctx_t ctx)
+-{
+-	*(uint64_t *)ctx = 0;
+-}
+-
+-/* the digests are the ones XNU builds in (SHA-256 and SHA-512): what its own boot code (entropy_init and the like) uses */
+-static void
+-linux64_ccdigest_init(const struct ccdigest_info *di, ccdigest_ctx_t ctx)
+-{
+-	ccdigest_init(di, ctx);
+-}
+-
+-static void
+-linux64_ccdigest_update(const struct ccdigest_info *di, ccdigest_ctx_t ctx, unsigned long len, const void *data)
+-{
+-	ccdigest_update(di, ctx, len, data);
+-}
+-
+-static void
+-linux64_ccdigest_final(const struct ccdigest_info *di, ccdigest_ctx_t ctx, void *digest)
++/* the host's generator (Linux's get_random_bytes), which the corecrypto kext's take their numbers from (xc_random) */
++void
++linux64_random(void *buf, unsigned long len)
+ {
+-	di->final(di, ctx, digest);
++	linux64_call2(LINUX64_CALL_RANDOM, (unsigned long)buf, len);
+ }
+ 
++/*
++ * XNU wants a crypto provider from EARLY_BOOT on (vm_map_store_crypto_init, read_random's PRNG): the corecrypto kext, which
++ * PE_init_iokit starts before EARLY_BOOT as a kernel external component. A kernel booted without it (a lone MH_EXECUTE, or
++ * a collection without the kext) stops here and says so, instead of at its first null call.
++ */
++__startup_func
+ static void
+-linux64_ccdigest(const struct ccdigest_info *di, unsigned long len, const void *data, void *digest)
+-{
+-	ccdigest_di_decl(di, ctx);
+-	ccdigest_init(di, ctx);
+-	ccdigest_update(di, ctx, len, data);
+-	di->final(di, ctx, digest);
+-}
+-
+-static struct crypto_functions linux64_crypto = {
+-	.ccdigest_init_fn = linux64_ccdigest_init,
+-	.ccdigest_update_fn = linux64_ccdigest_update,
+-	.ccdigest_final_fn = linux64_ccdigest_final,
+-	.ccdigest_fn = linux64_ccdigest,
+-	.ccsha256_di = &ccsha256_ltc_di,
+-	.ccsha512_di = &ccsha512_ltc_di,
+-	.random_generate_fn = linux64_random_generate,
+-	.random_uniform_fn = linux64_random_uniform,
+-	.random_kmem_ctx_size_fn = linux64_random_kmem_ctx_size,
+-	.random_kmem_init_fn = linux64_random_kmem_init,
+-};
+-
+-/* The kernel PRNG (read_random) is the host's generator too: nothing to seed, reseed or refresh. */
+-static void linux64_prng_init(struct cckprng_ctx *ctx, size_t sn, const void *s, size_t nn, const void *n, cckprng_getentropy g, void *ga)
+-{
+-	(void)ctx; (void)sn; (void)s; (void)nn; (void)n; (void)g; (void)ga;
+-}
+-static void linux64_prng_init_with_getentropy(struct cckprng_ctx *ctx, unsigned m, size_t sn, const void *s, size_t nn, const void *n, cckprng_getentropy g, void *ga)
++linux64_crypto_check(void)
+ {
+-	(void)ctx; (void)m; (void)sn; (void)s; (void)nn; (void)n; (void)g; (void)ga;
+-}
+-static void linux64_prng_initgen(struct cckprng_ctx *ctx, unsigned gen_idx)
+-{
+-	(void)ctx; (void)gen_idx;
+-}
+-static void linux64_prng_reseed(struct cckprng_ctx *ctx, size_t nbytes, const void *seed)
+-{
+-	(void)ctx; (void)nbytes; (void)seed;
+-}
+-static void linux64_prng_refresh(struct cckprng_ctx *ctx)
+-{
+-	(void)ctx;
+-}
+-static void linux64_prng_generate(struct cckprng_ctx *ctx, unsigned gen_idx, size_t nbytes, void *out)
+-{
+-	(void)ctx; (void)gen_idx;
+-	linux64_call2(LINUX64_CALL_RANDOM, (unsigned long)out, nbytes);
++	if (linux64_hook && g_crypto_funcs == NULL) {
++		panic("linux64: no crypto provider by EARLY_BOOT: the corecrypto kext (com.apple.kec.corecrypto) comes from "
++		    "a kernel collection (scripts/x86-kc-build.sh)");
++	}
+ }
+-static const struct cckprng_funcs linux64_prng_funcs = {
+-	.init = linux64_prng_init,
+-	.initgen = linux64_prng_initgen,
+-	.reseed = linux64_prng_reseed,
+-	.refresh = linux64_prng_refresh,
+-	.generate = linux64_prng_generate,
+-	.init_with_getentropy = linux64_prng_init_with_getentropy,
+-};
+-static uint64_t linux64_prng_ctx[8];
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, linux64_crypto_check);
+ 
+ /*
+  * A kernel page fault (linux64_fault_tramp): what kernel_trap() does for T_PAGE_FAULT. One vm_fault in the kernel map
+@@ -449,6 +362,29 @@ linux64_platform_check(const struct linux64_x86_boot *b)
+ 	say_kv("device tree accepted: /chosen found (kSuccess = 1)", (unsigned long)SecureDTLookupEntry(NULL, "/chosen", &chosen));
+ }
+ 
++/*
++ * A kernel in a kernel collection (MH_DYLIB_IN_CACHE in its header): the collection's header is the start of what xnu.ko
++ * placed (the image), and its kexts' pointers are chained fixups XNU applies before anything reads them, as vstart does.
++ */
++extern void linux64_kc_init(uintptr_t kc_header);
++
++static void
++linux64_kc_check(const struct linux64_x86_boot *b)
++{
++	const struct mach_header_64 *kc = (const struct mach_header_64 *)(VM_MIN_KERNEL_ADDRESS + b->image_pa);
++
++	if (!kernel_mach_header_is_in_fileset(&_mh_execute_header)) {
++		say("linux64: a kernel of its own (MH_EXECUTE), no kernel collection\n");
++		return;
++	}
++	if (kc->magic != MH_MAGIC_64 || kc->filetype != MH_FILESET) {
++		say_kv("linux64: the kernel is in a collection, but the image does not start with one; it starts with", kc->magic);
++		linux64_call2(LINUX64_CALL_HALT, 0, 0);
++	}
++	linux64_kc_init((uintptr_t)kc);
++	say_kv("linux64: kernel collection's chained fixups applied; its header at", (unsigned long)kc);
++}
++
+ extern pd_entry_t *KPTphys;
+ extern pd_entry_t *IdlePTD;
+ extern pdpt_entry_t *IdlePDPT;
+@@ -572,6 +508,7 @@ linux64_x86_init(void *arg)
+ 		say("linux64: this CPU has no RDPID: XNU's per-CPU data cannot be found\n");
+ 	} else {
+ 		linux64_percpu_check();
++		linux64_kc_check((const struct linux64_x86_boot *)arg);
+ 		linux64_platform_check((const struct linux64_x86_boot *)arg);
+ 		linux64_kprintf_check();
+ 		linux64_clock_check();
+@@ -584,6 +521,14 @@ linux64_x86_init(void *arg)
+ 		timer_call_init();
+ 		cpu_init();
+ 		kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
++		/*
++		 * The console is the serial one, whose output goes to the host's log (pal_serial_putc): what i386_init does for
++		 * a serial= boot-arg. Without it XNU's console stays the video one, and with no screen printf's output is lost.
++		 */
++		serialmode |= SERIALMODE_OUTPUT;
++		serial_console_enabled = true;
++		(void)switch_to_serial_console();
++		disableConsoleOutput = FALSE;
+ 		PE_init_printf(FALSE);
+ 		kprintf("version = %s\n", version);
+ 		kprintf("kprintf initialized: PE_kputc is %p, pal_serial_putc %p\n", (void *)PE_kputc, (void *)pal_serial_putc);
+@@ -599,8 +544,6 @@ linux64_x86_init(void *arg)
+ 		say("linux64: processor_bootstrap returned\n");
+ 		/* the host runs XNU on one CPU (xnu.ko binds CPU 0): the firmware's count, which ACPI gives on hardware */
+ 		max_cpus_from_firmware = 1;
+-		register_crypto_functions(&linux64_crypto);
+-		register_and_init_prng((struct cckprng_ctx *)linux64_prng_ctx, &linux64_prng_funcs);
+ 		say("linux64: machine_startup...\n");
+ 		machine_startup();
+ 	}
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+index c16879f..5ddeb31 100644
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -1168,7 +1168,20 @@ pmap_lowmem_finalize(void)
+ 	 * Remove all mappings past the boot-cpu descriptor aliases and low globals.
+ 	 * Non-boot-cpu GDT aliases will be remapped later as needed.
+ 	 */
++#if defined(LINUX64)
++	/*
++	 * Hosted by xnu.ko, a kernel collection's header is below the kernel's __HIB (vm_kernel_base), and XNU reads it for
++	 * as long as it runs (PE_get_primary_kc_format, the kexts' segments): its mappings stay.
++	 */
++	{
++		vm_offset_t kc = (vm_offset_t)PE_get_kc_header(KCKindPrimary);
++		vm_offset_t low_end = kc && kc < vm_kernel_base ? trunc_page(kc) : vm_kernel_base;
++
++		pmap_remove(kernel_pmap, LOWGLOBAL_ALIAS + PAGE_SIZE, low_end);
++	}
++#else
+ 	pmap_remove(kernel_pmap, LOWGLOBAL_ALIAS + PAGE_SIZE, vm_kernel_base);
++#endif
+ 
+ 	/*
+ 	 * Release any memory for early boot 4K page table pages that got replaced
+diff --git a/pexpert/i386/pe_serial.c b/pexpert/i386/pe_serial.c
+index 5e62f29..b310015 100644
+--- a/pexpert/i386/pe_serial.c
++++ b/pexpert/i386/pe_serial.c
+@@ -34,6 +34,9 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/protos.h>
+ #include <pexpert/pexpert.h>
++#if defined(LINUX64)
++#include <i386/pal_routines.h>
++#endif
+ 
+ struct pe_serial_functions {
+ 	void            (*uart_init) (void);
+@@ -651,6 +654,23 @@ serial_putc_options( char c, __unused bool poll )
+ 	serial_putc(c);
+ }
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: no UART is XNU's (the ports are Linux's), so the console's output (printf, the console ring) goes to
++ * the host's log as kprintf's does (pal_serial_putc), and there is no serial input.
++ */
++void
++serial_putc( char c )
++{
++	pal_serial_putc(c);
++}
++
++int
++serial_getc( void )
++{
++	return -1;
++}
++#else
+ void
+ serial_putc( char c )
+ {
+@@ -662,3 +682,4 @@ serial_getc( void )
+ {
+ 	return uart_getc();
+ }
++#endif

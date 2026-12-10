@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Links a kext from arm64e object files for a kernel collection: its sections laid out into the segments a kext in a
-collection has (__TEXT with the Mach-O header, __TEXT_EXEC, __DATA_CONST, __DATA), its kmod_info, a GOT for what the
-code loads through one, every relocation resolved, and every pointer handed back as a chained fixup for the collection.
+"""Links a kext from arm64e (or, for the x86_64 port, x86_64) object files for a kernel collection: its sections laid out
+into the segments a kext in a collection has (__TEXT with the Mach-O header, __TEXT_EXEC, __DATA_CONST, __DATA), its
+kmod_info, a GOT for what the code loads through one, every relocation resolved, and every pointer handed back as a
+chained fixup for the collection (signed as the arm64e ABI has it; x86_64 pointers are plain).
 
 Placement is the caller's: `layout()` gives each segment's size and alignment, `place()` takes the address each one
 goes to, `link()` resolves and returns the bytes of each segment, its load commands and its pointers."""
 import struct
 import uuid
 
-from macho import (HEADER, MH_MAGIC_64, MH_OBJECT, MH_KEXT_BUNDLE, CPU_TYPE_ARM64, LC_SEGMENT_64, LC_SYMTAB, LC_UUID,
+from macho import (HEADER, MH_MAGIC_64, MH_OBJECT, MH_KEXT_BUNDLE, CPU_TYPE_ARM64, CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL,
+                   LC_SEGMENT_64, LC_SYMTAB, LC_UUID,
                    N_STAB, N_PEXT, N_TYPE, N_EXT, N_UNDF, N_ABS, N_SECT, NLIST, Fixup, Image, Section, Segment,
                    align, name16)
 
@@ -39,7 +41,10 @@ PLACEMENT = {
     ('__DATA', '__common'): ('__DATA', '__common'),
 }
 # sections that carry nothing into the kext
-DROPPED = {('__LD', '__compact_unwind'), ('__TEXT', '__eh_frame'), ('__LLVM', '__bitcode'), ('__LLVM', '__cmdline')}
+DROPPED = {('__LD', '__compact_unwind'), ('__TEXT', '__eh_frame'), ('__LLVM', '__bitcode'), ('__LLVM', '__cmdline'),
+           ('__KLDDATA', '__static_if'), ('__BOOTDATA', '__static_if')}    # kern/assert.h's jump keys: only the kernel's
+                                                                            # segment is patched, the code keeps its
+                                                                            # compile-time key value
 SEGMENTS = ['__TEXT', '__TEXT_EXEC', '__DATA_CONST', '__DATA']      # their order in the kext
 PROT = {'__TEXT': 1, '__TEXT_EXEC': 5, '__DATA_CONST': 3, '__DATA': 3}
 SECT_FLAGS = {'__text': 0x80000400, '__cstring': 0x2, '__literal4': 0x3, '__literal8': 0x4, '__literal16': 0xe,
@@ -50,6 +55,11 @@ ZEROFILL = {'__bss', '__common'}
 UNSIGNED, SUBTRACTOR, BRANCH26, PAGE21, PAGEOFF12, GOT_LOAD_PAGE21, GOT_LOAD_PAGEOFF12, POINTER_TO_GOT = range(8)
 ADDEND, AUTHENTICATED_POINTER = 10, 11
 CPU_SUBTYPE_ARM64E = 2
+# x86_64 relocation types (<mach-o/x86_64/reloc.h>); SIGNED_n: the 32-bit field is followed by n bytes of immediate
+X86_UNSIGNED, X86_SIGNED, X86_BRANCH, X86_GOT_LOAD, X86_GOT, X86_SUBTRACTOR, X86_SIGNED_1, X86_SIGNED_2, X86_SIGNED_4 = \
+    range(9)
+X86_SIGNED_BIAS = {X86_SIGNED: 0, X86_BRANCH: 0, X86_GOT_LOAD: 0, X86_GOT: 0, X86_SIGNED_1: 1, X86_SIGNED_2: 2,
+                   X86_SIGNED_4: 4}
 
 # kmod_info_t (<mach/kmod.h>, 4-byte packed): next, info_version, id, name[64], version[64], reference_count,
 # reference_list, address, size, hdr_size, start, stop
@@ -76,13 +86,16 @@ class OutSection:
 
 
 class Obj:
-    def __init__(self, path):
+    def __init__(self, path, arch):
         self.path = path
         self.buf = open(path, 'rb').read()
         self.img = Image(self.buf)
+        if arch == 'x86_64':
+            if self.img.filetype != MH_OBJECT or self.img.cputype != CPU_TYPE_X86_64:
+                raise LinkError(f'{path}: not an x86_64 object')
         # arm64e only (the subtype's low 24 bits; the rest is the pointer authentication ABI's version): an arm64 object
         # signs none of its pointers, and the kext is an arm64e one whatever went into it
-        if (self.img.filetype != MH_OBJECT or self.img.cputype != CPU_TYPE_ARM64 or
+        elif (self.img.filetype != MH_OBJECT or self.img.cputype != CPU_TYPE_ARM64 or
                 self.img.cpusubtype & 0xffffff != CPU_SUBTYPE_ARM64E):
             raise LinkError(f'{path}: not an arm64e object')
         self.sects = self.img.sections()       # input sections, 1-based in nlist n_sect
@@ -91,11 +104,15 @@ class Obj:
 
 
 class Kext:
-    """One kext from its spec (scripts/kexts' NAME.json: name, bundle, version, start, stop, objects...)."""
+    """One kext from its spec (scripts/kexts' NAME.json: name, bundle, version, start, stop, objects...), for `arch`
+    (arm64e or x86_64)."""
 
-    def __init__(self, spec, objects):
+    def __init__(self, spec, objects, arch='arm64e'):
+        if arch not in ('arm64e', 'x86_64'):
+            raise LinkError(f'{spec["bundle"]}: no linking for {arch}')
         self.spec = spec
-        self.objs = [Obj(p) for p in objects]
+        self.arch = arch
+        self.objs = [Obj(p, arch) for p in objects]
         self.out = {}                           # (seg, sect) -> OutSection, in creation order
         self.globals = {}                       # name -> (OutSection, offset) of defined external symbols
         self.got = {}                           # symbol name -> index in __got
@@ -164,7 +181,8 @@ class Kext:
         for o in self.objs:
             for s in o.sects:
                 for r in self.relocs(o, s):
-                    if r[1] in (GOT_LOAD_PAGE21, GOT_LOAD_PAGEOFF12, POINTER_TO_GOT):
+                    if r[1] in ((X86_GOT_LOAD, X86_GOT) if self.arch == 'x86_64' else
+                                (GOT_LOAD_PAGE21, GOT_LOAD_PAGEOFF12, POINTER_TO_GOT)):
                         if not r[3]:
                             raise LinkError(f'{o.path}: GOT load of a section, not a symbol')
                         name = o.syms[r[2]][0]
@@ -265,6 +283,9 @@ class Kext:
                 out, off = o.where[si]
                 if not s.zerofill:
                     out.data[off:off + s.size] = o.buf[s.offset:s.offset + s.size]
+                if self.arch == 'x86_64':
+                    self.relocate_x86(o, s, out, off, sym_addr, pending, fixups, unresolved)
+                    continue
                 addend = 0
                 for raddr, typ, num, ext, length, pcrel in self.relocs(o, s):
                     if typ == ADDEND:
@@ -348,8 +369,12 @@ class Kext:
         k = data.data
         struct.pack_into('<QIi64s64si', k, 0, 0, 1, -1, sp['bundle'].encode(), sp['version'].encode(), -1)
         struct.pack_into('<QQQQ', k, KMOD_ADDRESS, text['addr'], text['size'], 0, 0)
-        fixups[data.addr + KMOD_START] = Fixup(ext_addr(sp['start']), 0, KMOD_FUNC_DIV, 0)
-        fixups[data.addr + KMOD_STOP] = Fixup(ext_addr(sp['stop']), 0, KMOD_FUNC_DIV, 0)
+        if self.arch == 'x86_64':
+            fixups[data.addr + KMOD_START] = Fixup(ext_addr(sp['start']))
+            fixups[data.addr + KMOD_STOP] = Fixup(ext_addr(sp['stop']))
+        else:
+            fixups[data.addr + KMOD_START] = Fixup(ext_addr(sp['start']), 0, KMOD_FUNC_DIV, 0)
+            fixups[data.addr + KMOD_STOP] = Fixup(ext_addr(sp['stop']), 0, KMOD_FUNC_DIV, 0)
         if unresolved:
             raise LinkError(f'{sp["bundle"]}: unresolved symbols: {" ".join(sorted(unresolved))}')
         # every named symbol, for symbolizing
@@ -369,6 +394,83 @@ class Kext:
                     b[s.segoff:s.segoff + s.size] = s.data
             segments[seg] = b
         return {'segments': segments, 'fixups': fixups, 'symbols': dict(self.symbols)}
+
+    def relocate_x86(self, o, s, out, off, sym_addr, pending, fixups, unresolved):
+        """One x86_64 input section's relocations, as ld64 applies them. A pc-relative field is 32 bits; an extern one
+        holds the addend and comes to S + A - (P + 4) (with SIGNED_n the bias it adds and the one it subtracts
+        cancel); a section-relative one holds the displacement it had in the object, to the end of its instruction
+        (P + 4 + n). A 64-bit UNSIGNED one is a pointer: a chained fixup, plain. A SUBTRACTOR and the UNSIGNED after it
+        at the same place are a 32-bit difference of two symbols, A - B plus the addend the field holds (a table of
+        offsets: switch tables)."""
+        minus = None                                        # the SUBTRACTOR waiting for its UNSIGNED: (place, B)
+        for raddr, typ, num, ext, length, pcrel in self.relocs(o, s):
+            pos = off + raddr
+            place = out.addr + pos
+            name = o.syms[num][0] if ext else None
+            if typ == X86_SUBTRACTOR:
+                if not ext or length != 2 or pcrel or minus is not None:
+                    raise LinkError(f'{o.path}: SUBTRACTOR at {s.sectname}+{raddr:#x}: only a 32-bit difference of '
+                                    f'two symbols is linked')
+                minus = (raddr, num)
+                continue
+            if minus is not None:
+                if typ != X86_UNSIGNED or not ext or length != 2 or pcrel or raddr != minus[0]:
+                    raise LinkError(f'{o.path}: SUBTRACTOR at {s.sectname}+{minus[0]:#x} without its UNSIGNED')
+                bnum, minus = minus[1], None
+                a, b = sym_addr(o, num), sym_addr(o, bnum)
+                if a is None or b is None:
+                    unresolved.add(name if a is None else o.syms[bnum][0])
+                    continue
+                v = a - b + struct.unpack_from('<i', out.data, pos)[0]
+                if not -(1 << 31) <= v < (1 << 31):
+                    raise LinkError(f'{o.path}: difference at {s.sectname}+{raddr:#x} does not fit 32 bits ({v:#x})')
+                struct.pack_into('<i', out.data, pos, v)
+                continue
+            if typ == X86_UNSIGNED:
+                if length != 3 or pcrel:
+                    raise LinkError(f'{o.path}: {8 << length}-bit absolute reference at {s.sectname}+{raddr:#x}')
+                add = struct.unpack_from('<q', out.data, pos)[0]
+                struct.pack_into('<Q', out.data, pos, 0)
+                if ext:
+                    target = sym_addr(o, num)
+                    if target is None:
+                        pending.append((place, name, Fixup(0), add))
+                        continue
+                    fixups[place] = Fixup((target + add) & 0xffffffffffffffff)
+                else:
+                    ts = o.sects[num - 1]
+                    tout, toff = o.where[num - 1]
+                    fixups[place] = Fixup((tout.addr + toff + (add - ts.addr)) & 0xffffffffffffffff)
+                continue
+            if typ not in X86_SIGNED_BIAS or length != 2 or not pcrel:
+                raise LinkError(f'{o.path}: relocation type {typ} ({8 << length}-bit, pcrel {pcrel}) at '
+                                f'{s.sectname}+{raddr:#x}')
+            content = struct.unpack_from('<i', out.data, pos)[0]
+            bias = X86_SIGNED_BIAS[typ]
+            if typ in (X86_GOT_LOAD, X86_GOT):
+                if not ext:
+                    raise LinkError(f'{o.path}: GOT load of a section, not a symbol')
+                t = self.got_addr(name) + content
+            elif ext:
+                t = sym_addr(o, num)
+                if t is None:
+                    unresolved.add(name)
+                    continue
+                t += content
+            else:
+                src = s.addr + raddr                        # where the field is in the object
+                dst = src + 4 + bias + content              # what the instruction reaches there
+                ts = o.sects[num - 1]
+                if num - 1 not in o.where:
+                    raise LinkError(f'{o.path}: a reference into dropped section {ts.segname},{ts.sectname}')
+                tout, toff = o.where[num - 1]
+                t = tout.addr + toff + (dst - ts.addr) - bias  # the bias is the instruction's, added again below
+            delta = t - (place + 4)
+            if not -(1 << 31) <= delta < (1 << 31):
+                raise LinkError(f'{o.path}: {name or "a section"} out of reach of {s.sectname}+{raddr:#x} ({delta:#x})')
+            struct.pack_into('<i', out.data, pos, delta)
+        if minus is not None:
+            raise LinkError(f'{o.path}: SUBTRACTOR at {s.sectname}+{minus[0]:#x} without its UNSIGNED')
 
     def got_addr(self, name):
         return self.out[('__DATA_CONST', '__got')].addr + 8 * self.got[name]
@@ -402,7 +504,8 @@ class Kext:
         cmds.append(struct.pack('<IIIIII', LC_SYMTAB, 24, le_off, 0, le_off, 0))
         cmds.append(struct.pack('<II', LC_UUID, 24) + self.uuid())
         body = b''.join(cmds)
-        hdr = HEADER.pack(MH_MAGIC_64, CPU_TYPE_ARM64, 0xc0000002, MH_KEXT_BUNDLE, len(cmds), len(body), MH_FLAGS, 0)
+        cpu, sub = (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL) if self.arch == 'x86_64' else (CPU_TYPE_ARM64, 0xc0000002)
+        hdr = HEADER.pack(MH_MAGIC_64, cpu, sub, MH_KEXT_BUNDLE, len(cmds), len(body), MH_FLAGS, 0)
         if len(hdr) + len(body) > HEADER_RESERVE:
             raise LinkError(f'{self.spec["bundle"]}: load commands do not fit in {HEADER_RESERVE:#x} bytes')
         return hdr + body

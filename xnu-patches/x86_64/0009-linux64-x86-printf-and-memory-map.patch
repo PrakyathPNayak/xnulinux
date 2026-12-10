@@ -1,0 +1,58 @@
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index f6fc60b..6448adf 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -22,6 +22,7 @@
+ #include <pexpert/device_tree.h>
+ #include <pexpert/i386/boot.h>
+ #include <libsa/string.h>
++#include <kern/startup.h>
+ #include <i386/proc_reg.h>
+ #include <i386/machine_routines.h>
+ 
+@@ -141,6 +142,8 @@ linux64_kprintf_check(void)
+ }
+ 
+ extern void kernel_startup_bootstrap(void);
++extern void timer_call_init(void);
++extern void cpu_init(void);
+ extern void pal_i386_init(void);
+ extern void tsc_init(void);
+ extern void rtclock_early_init(void);
+@@ -197,6 +200,8 @@ linux64_percpu_check(void)
+  * what XNU takes is shown by looking up "/chosen" in it.
+  */
+ static boot_args linux64_boot_args;
++static EfiMemoryRange linux64_memmap[1];
++extern const char version[];
+ uint64_t linux64_tsc_hz;
+ 
+ static void
+@@ -216,6 +221,14 @@ linux64_platform_check(const struct linux64_x86_boot *b)
+ 	ba->deviceTreeLength = (uint32_t)b->dt_len;
+ 	ba->PhysicalMemorySize = b->mem_size;
+ 	linux64_tsc_hz = b->tsc_hz;
++	/* the memory XNU may use, as the one region of an EFI memory map (physical addresses are offsets in the window) */
++	linux64_memmap[0].Type = kEfiConventionalMemory;
++	linux64_memmap[0].PhysicalStart = b->mem_base;
++	linux64_memmap[0].NumberOfPages = b->mem_size >> 12;
++	ba->MemoryMap = (uint32_t)((uintptr_t)linux64_memmap - VM_MIN_KERNEL_ADDRESS);
++	ba->MemoryMapSize = sizeof(linux64_memmap);
++	ba->MemoryMapDescriptorSize = sizeof(EfiMemoryRange);
++	ba->MemoryMapDescriptorVersion = 1;
+ 	say_kv("boot_args: kernel at", ba->kaddr);
+ 	say_kv("boot_args: device tree at", ba->deviceTreeP);
+ 	PE_init_platform(FALSE, ba);
+@@ -243,6 +256,12 @@ linux64_x86_init(void *arg)
+ 		say("linux64: kernel_startup_bootstrap...\n");
+ 		kernel_startup_bootstrap();
+ 		say("linux64: kernel_startup_bootstrap returned\n");
++		timer_call_init();
++		cpu_init();
++		kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
++		PE_init_printf(FALSE);
++		kprintf("version = %s\n", version);
++		kprintf("kprintf initialized: PE_kputc is %p, pal_serial_putc %p\n", (void *)PE_kputc, (void *)pal_serial_putc);
+ 	}
+ 	linux64_call2(LINUX64_CALL_HALT, 0, 0);
+ }

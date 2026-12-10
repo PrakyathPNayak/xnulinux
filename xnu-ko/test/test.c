@@ -29,6 +29,14 @@
 #define asm
 #define volatile(...)		/* of `__asm__ volatile(...)`: the qualifier is never followed by a parenthesis */
 #define target(...) unused	/* __attribute__((target("branch-protection=none"))) is AArch64's */
+/*
+ * These are the module's sources for arm64 hosts: on a host of another architecture the test compiles their AArch64
+ * branches (their inline statements are compiled out above), so one module is tested on every host.
+ */
+#define __maybe_unused __attribute__((unused))
+#if !defined(__aarch64__)
+#define __aarch64__ 1
+#endif
 #include "../xnu_main.c"
 #include "../macho.c"
 #include "../adt.c"
@@ -1254,6 +1262,23 @@ static int c_panic_stops_all(void)
 }
 
 /* what a load is refused for, with nothing left held: no image; a kernel without the hook; one built for another linux64_abi.h */
+/* an x86_64 kernel's LC_UNIXTHREAD (x86_thread_state64, 184 bytes) is smaller than arm64's: it loads, and its rip is the entry */
+static int c_x86_thread(void)
+{
+	unsigned char *t;
+	int bad = 0;
+
+	header(0, 2); mh->cputype = 0x01000007;
+	seg("__TEXT", 0, PG, 5);
+	t = cmd(LC_UNIXTHREAD, 184);
+	((u32_t *)t)[2] = 4; ((u32_t *)t)[3] = 42;			/* x86_THREAD_STATE64, its count */
+	*(u64_t *)(t + 16 + 16 * 8) = 0xffffff8000101000ULL;	/* rip: after the flavor and count, 16 registers */
+	CK(macho_load(&img, memcpy(malloc(8 * PG), file, 8 * PG), 8 * PG, ~0UL) == 0, "an x86_64 LC_UNIXTHREAD was refused");
+	CK(img.entry == 0xffffff8000101000ULL, "the x86_64 entry is %#llx", X(img.entry));
+	((u32_t *)t)[2] = 6;						/* an unknown flavor */
+	CK(macho_load(&img, memcpy(malloc(8 * PG), file, 8 * PG), 8 * PG, ~0UL) == -ENOEXEC, "an x86_64 LC_UNIXTHREAD of another flavor was taken");
+	return bad;
+}
 static int c_no_image(void) { small(); blobs(4096, 4096); firmware[0].name = "elsewhere"; return insmod(-2, 0); }
 static int c_no_hook(void)
 {
@@ -1605,6 +1630,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "what XNU is handed with the defaults: boot arguments, device tree, framebuffer, its entry and its variables", c_handed },
 	{ "the same with the default ram_mb", c_handed_256 },
 	{ "a fixup chain with an authenticated pointer and a bind", c_chain },
+	{ "an x86_64 kernel's LC_UNIXTHREAD: loaded, its rip the entry, another flavor refused", c_x86_thread },
 	{ "no image: refused, the RAM disk and the trust cache given back", c_no_image },
 	{ "a kernel without linux64_hook is refused", c_no_hook },
 	{ "a kernel built for another linux64_abi.h is refused, and said", c_abi },

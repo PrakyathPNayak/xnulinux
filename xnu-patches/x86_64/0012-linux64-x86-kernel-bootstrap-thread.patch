@@ -1,0 +1,581 @@
+diff --git a/osfmk/i386/AT386/model_dep.c b/osfmk/i386/AT386/model_dep.c
+index 942eb3f..d80eae6 100644
+--- a/osfmk/i386/AT386/model_dep.c
++++ b/osfmk/i386/AT386/model_dep.c
+@@ -600,10 +600,7 @@ machine_init(void)
+ 	efi_init();
+ #endif
+ 
+-#if !defined(LINUX64)
+-	/* hosted by xnu.ko: the local APIC is Linux's, and XNU runs on the one CPU the host binds it to */
+ 	smp_init();
+-#endif
+ 
+ 	/*
+ 	 * Set up to use floating point.
+@@ -625,7 +622,13 @@ machine_init(void)
+ 	/*
+ 	 * Set up PAT for boot processor.
+ 	 */
++#if !defined(LINUX64)
++	/*
++	 * hosted by xnu.ko: the PAT is Linux's and serves every Linux mapping, so it is not rewritten. What XNU's PTEs ask for
++	 * as write-combining (PAT index 6) is uncacheable-minus under Linux's PAT: correct, slower for a framebuffer.
++	 */
+ 	pat_init();
++#endif
+ #endif
+ 
+ 	/*
+diff --git a/osfmk/i386/asm.h b/osfmk/i386/asm.h
+index be4b91d..c65a90b 100644
+--- a/osfmk/i386/asm.h
++++ b/osfmk/i386/asm.h
+@@ -381,4 +381,23 @@
+ 
+ #endif /* defined (__i386__) || defined (__x86_64__) */
+ 
++
++#ifdef __ASSEMBLER__
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: %gs is Linux's. This CPU's cpu_data is cpu_data_ptr[RDPID & 63] (osfmk/i386/cpu_data.h), found into
++ * %r10 (%r11 is scratch), which the macros below use and nothing else here does.
++ */
++#define LOAD_CPU_DATA					\
++	rdpid	%r10				;	\
++	andl	$63, %r10d			;	\
++	leaq	EXT(cpu_data_ptr)(%rip), %r11	;	\
++	movq	(%r11,%r10,8), %r10		;
++#define PERCPU(off)	off(%r10)
++#else
++#define LOAD_CPU_DATA
++#define PERCPU(off)	%gs:off
++#endif
++#endif /* __ASSEMBLER__ */
++
+ #endif /* _I386_ASM_H_ */
+diff --git a/osfmk/i386/fpu.c b/osfmk/i386/fpu.c
+index b4f4778..8cbee48 100644
+--- a/osfmk/i386/fpu.c
++++ b/osfmk/i386/fpu.c
+@@ -467,7 +467,9 @@ init_fpu(void)
+ 	 * then trying to read the correct bit patterns from
+ 	 * the control and status registers.
+ 	 */
++#if !defined(LINUX64)
+ 	set_cr0((get_cr0() & ~(CR0_EM | CR0_TS)) | CR0_NE);       /* allow use of FPU */
++#endif
+ 	fninit();
+ #if     DEBUG
+ 	status = fnstsw();
+@@ -477,11 +479,13 @@ init_fpu(void)
+ #endif
+ 	/* Advertise SSE support */
+ 	if (cpuid_features() & CPUID_FEATURE_FXSR) {
++#if !defined(LINUX64)
+ 		set_cr4(get_cr4() | CR4_OSFXS);
+ 		/* And allow SIMD exceptions if present */
+ 		if (cpuid_features() & CPUID_FEATURE_SSE) {
+ 			set_cr4(get_cr4() | CR4_OSXMM);
+ 		}
++#endif
+ 	} else {
+ 		panic("fpu is not FP_FXSR");
+ 	}
+@@ -497,6 +501,25 @@ init_fpu(void)
+ 		}
+ 	}
+ 
++#if defined(LINUX64)
++	/*
++	 * Hosted by xnu.ko: CR0, CR4 and XCR0 are Linux's and stay as they are (FKI has saved Linux's FPU state out of the
++	 * registers when XNU runs, so XNU may use them). XNU's capability is what Linux enabled in XCR0.
++	 */
++	if (cpuid_features() & CPUID_FEATURE_XSAVE) {
++		uint32_t xcr0_lo, xcr0_hi;
++		__asm__ volatile ("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
++		if ((xcr0_lo & AVX512_XMASK) == AVX512_XMASK) {
++			fpu_capability = AVX512;
++			fpu_default = AVX;
++		} else if ((xcr0_lo & AVX_XMASK) == AVX_XMASK) {
++			fpu_capability = AVX;
++			fpu_default = AVX;
++		}
++		kprintf("XCR0 is Linux's: 0x%x\n", xcr0_lo);
++	}
++	if (0)
++#endif
+ 	/* Configure the XSAVE context mechanism if the processor supports
+ 	 * AVX/YMM registers
+ 	 */
+@@ -547,10 +570,12 @@ init_fpu(void)
+ 	fpinit();
+ 	current_cpu_datap()->cpu_xstate = fpu_default;
+ 
++#if !defined(LINUX64)
+ 	/*
+ 	 * Trap wait instructions.  Turn off FPU for now.
+ 	 */
+ 	set_cr0(get_cr0() | CR0_TS | CR0_MP);
++#endif
+ }
+ 
+ /*
+@@ -757,6 +782,13 @@ fpu_switch_context(thread_t old, thread_t new)
+ 		}
+ 	}
+ 
++#if defined(LINUX64)
++	/*
++	 * Hosted by xnu.ko: XCR0 is Linux's (it also enables features XNU has no mask for, such as PKRU) and stays as it is;
++	 * XNU's xstate only says which of its save formats a thread uses, and XSAVE/XRSTOR with XNU's mask touch no more.
++	 */
++	cdp->cpu_xstate = new_xstate;
++#else
+ 	assertf(fpu_YMM_capable ? (xgetbv(XCR0) == xstate_xmask[cdp->cpu_xstate]) : TRUE, "XCR0 mismatch: 0x%llx 0x%x 0x%x", xgetbv(XCR0), cdp->cpu_xstate, xstate_xmask[cdp->cpu_xstate]);
+ 	if (new_xstate != (xstate_t) cdp->cpu_xstate) {
+ 		DBG("fpu_switch_context(%p,%p) new xstate: %s\n",
+@@ -764,6 +796,7 @@ fpu_switch_context(thread_t old, thread_t new)
+ 		xsetbv(0, xstate_xmask[new_xstate]);
+ 		cdp->cpu_xstate = new_xstate;
+ 	}
++#endif
+ 	set_ts();
+ }
+ 
+diff --git a/osfmk/i386/i386_lock.s b/osfmk/i386/i386_lock.s
+index 3022019..a380679 100644
+--- a/osfmk/i386/i386_lock.s
++++ b/osfmk/i386/i386_lock.s
+@@ -62,21 +62,6 @@
+ #define LOAD_PTR_ARG1(x)	mov x, %rsi ;
+ #define CALL_PANIC()		xorb %al,%al ; call EXT(panic) ;
+ 
+-#if defined(LINUX64)
+-/*
+- * Hosted by xnu.ko: %gs is Linux's. This CPU's cpu_data is cpu_data_ptr[RDPID & 63] (osfmk/i386/cpu_data.h), found into
+- * %r10 (%r11 is scratch), which the macros below use and nothing else here does.
+- */
+-#define LOAD_CPU_DATA					\
+-	rdpid	%r10				;	\
+-	andl	$63, %r10d			;	\
+-	leaq	EXT(cpu_data_ptr)(%rip), %r11	;	\
+-	movq	(%r11,%r10,8), %r10		;
+-#define PERCPU(off)	off(%r10)
+-#else
+-#define LOAD_CPU_DATA
+-#define PERCPU(off)	%gs:off
+-#endif
+ 
+ #define PREEMPTION_DISABLE				\
+ 	LOAD_CPU_DATA					\
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index 4955856..e9e3991 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -229,6 +229,18 @@ ml_static_mfree(
+ 
+ 		pmap_remove(kernel_pmap, vaddr_cur, vaddr_cur + map_size);
+ 		while (map_size > 0) {
++#if defined(LINUX64)
++			/*
++			 * Hosted by xnu.ko: the memory map the host gives XNU is one region that starts after the image and the boot
++			 * data, so those pages are not the VM's to take: they stay as they are.
++			 */
++			if (!pmap_valid_page(ppn)) {
++				map_size -= PAGE_SIZE;
++				vaddr_cur += PAGE_SIZE;
++				ppn++;
++				continue;
++			}
++#endif
+ 			assert(pmap_valid_page(ppn));
+ 			if (IS_MANAGED_PAGE(ppn)) {
+ 				vm_page_create_canonical(ppn);
+diff --git a/osfmk/i386/mp.c b/osfmk/i386/mp.c
+index f693bbf..7969a77 100644
+--- a/osfmk/i386/mp.c
++++ b/osfmk/i386/mp.c
+@@ -211,10 +211,12 @@ smp_init(void)
+ {
+ 	console_init();
+ 
++#if !defined(LINUX64)
+ 	if (!i386_smp_init(LAPIC_NMI_INTERRUPT, NMIInterruptHandler,
+ 	    LAPIC_VECTOR(INTERPROCESSOR), cpu_signal_handler)) {
+ 		return;
+ 	}
++#endif	/* hosted by xnu.ko: the local APIC is Linux's, so its vectors and handlers are not registered */
+ 
+ 	cpu_thread_init();
+ 
+diff --git a/osfmk/i386/pcb_native.c b/osfmk/i386/pcb_native.c
+index bf244fb..480e184 100644
+--- a/osfmk/i386/pcb_native.c
++++ b/osfmk/i386/pcb_native.c
+@@ -542,6 +542,19 @@ act_machine_switch_pcb(thread_t old, thread_t new)
+ 	}
+ #endif
+ 
++#if defined(LINUX64)
++	/*
++	 * Hosted by xnu.ko: only kernel threads run so far. The segment registers, the TSS stack, the user GS base, the
++	 * LDT and the user address space are Linux's to switch and come with user mode; what a kernel thread switch keeps
++	 * is where its saved state is.
++	 */
++	cdp->cpu_uber.cu_isf = (vm_offset_t) &pcb->iss->ss_64.isf;
++	cdp->cpu_curthread_do_segchk = new->machine.mthr_do_segchk;
++	(void)old;
++	(void)ldtp;
++	(void)pcb_stack_top;
++	return;
++#endif
+ 	/*
+ 	 * Clear segment state
+ 	 * unconditionally for DS/ES/FS but more carefully for GS whose
+@@ -822,9 +835,12 @@ machine_thread_create(
+ 	/* Ensure that the "cthread" descriptor describes a valid
+ 	 * segment.
+ 	 */
++#if !defined(LINUX64)
++	/* hosted by xnu.ko: XNU has no GDT of its own to copy a descriptor from; a thread's segments come with the host's switch */
+ 	if ((pcb->cthread_desc.access & ACC_P) == 0) {
+ 		pcb->cthread_desc = *gdt_desc_p(USER_DS);
+ 	}
++#endif
+ 
+ 
+ 	pcb->insn_state_copyin_failure_errorcode = 0;
+diff --git a/osfmk/i386/proc_reg.h b/osfmk/i386/proc_reg.h
+index 48a3e12..63a6060 100644
+--- a/osfmk/i386/proc_reg.h
++++ b/osfmk/i386/proc_reg.h
+@@ -208,7 +208,16 @@
+ 
+ __BEGIN_DECLS
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: CR0.TS is Linux's and always clear in the kernel, so XNU's lazy FPU switching (TS set, #NM on first
++ * use) is off: the FPU is always available, and what saves and restores XNU's state at a switch is the host's context
++ * switch work, not a fault.
++ */
++#define set_ts() ((void)0)
++#else
+ #define set_ts() set_cr0(get_cr0() | CR0_TS)
++#endif
+ 
+ #if defined(LINUX64)
+ /*
+@@ -393,7 +402,9 @@ x86_get_flags(void)
+ static inline void
+ clear_ts(void)
+ {
++#if !defined(LINUX64)
+ 	__asm__ volatile ("clts");
++#endif
+ }
+ 
+ static inline unsigned short
+diff --git a/osfmk/i386/rtclock_native.c b/osfmk/i386/rtclock_native.c
+index baaa904..5622fad 100644
+--- a/osfmk/i386/rtclock_native.c
++++ b/osfmk/i386/rtclock_native.c
+@@ -157,7 +157,29 @@ rtc_timer_t rtc_timer_tsc_deadline = {
+ 	.rtc_set    = rtc_lapic_set_tsc_deadline_timer,
+ };
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: the local APIC is Linux's, so XNU programs no timer hardware. The deadline is only recorded (setPop
++ * keeps it in the CPU's rtcDeadline) and XNU polls it where it idles and at the other points it gets control
++ * (linux64_timer_poll), as the arm64 host does.
++ */
++static void
++rtc_linux64_config_timer(void)
++{
++}
++static uint64_t
++rtc_linux64_set_timer(uint64_t deadline, uint64_t now)
++{
++	return deadline > 0 ? MAX(deadline, now + rtc_decrementer_min) : 0;
++}
++rtc_timer_t rtc_timer_linux64 = {
++	.rtc_config = rtc_linux64_config_timer,
++	.rtc_set    = rtc_linux64_set_timer,
++};
++rtc_timer_t     *rtc_timer = &rtc_timer_linux64;
++#else
+ rtc_timer_t     *rtc_timer = &rtc_timer_lapic; /* defaults to LAPIC timer */
++#endif
+ 
+ /*
+  * rtc_timer_init() is called at startup on the boot processor only.
+@@ -167,6 +189,11 @@ rtc_timer_init(void)
+ {
+ 	int     TSC_deadline_timer = 0;
+ 
++#if defined(LINUX64)
++	rtc_decrementer_max = UINT64_MAX;       /* effectively none */
++	rtc_decrementer_min = 1 * NSEC_PER_USEC;
++	return;
++#endif
+ 	/* See whether we can use the local apic in TSC-deadline mode */
+ 	if ((cpuid_features() & CPUID_FEATURE_TSCTMR)) {
+ 		TSC_deadline_timer = 1;
+diff --git a/osfmk/x86_64/cswitch.s b/osfmk/x86_64/cswitch.s
+index e09e1e1..8caae32 100644
+--- a/osfmk/x86_64/cswitch.s
++++ b/osfmk/x86_64/cswitch.s
+@@ -71,15 +71,16 @@
+  * returns 'old' thread in %rax (which is always NULL)
+  */
+ Entry(Load_context)
++	LOAD_CPU_DATA
+ 	movq    %rdi, %rdx                      /* move thread arg to rdx */
+ 
+-	movq    %rdx,%gs:CPU_ACTIVE_THREAD      /* new thread is active */
++	movq    %rdx,PERCPU(CPU_ACTIVE_THREAD)      /* new thread is active */
+ 	movq    TH_KERNEL_STACK(%rdx),%rdx      /* get its kernel stack */
+ 	lea     -IKS_SIZE(%rdx),%rcx
+ 	add     EXT(kernel_stack_size)(%rip),%rcx /* point to stack top */
+ 
+-	movq    %rdx,%gs:CPU_ACTIVE_STACK       /* set current stack */
+-	movq    %rcx,%gs:CPU_KERNEL_STACK       /* set stack top */
++	movq    %rdx,PERCPU(CPU_ACTIVE_STACK)       /* set current stack */
++	movq    %rcx,PERCPU(CPU_KERNEL_STACK)       /* set stack top */
+ 
+ 	movq    KSS_RSP(%rcx),%rsp              /* switch stacks */
+ 	movq    KSS_RBX(%rcx),%rbx              /* restore registers */
+@@ -102,12 +103,13 @@ Entry(Load_context)
+  * returns 'old' thread in %rax
+  */
+ Entry(Switch_context)
++	LOAD_CPU_DATA
+ 	popq	%rax				/* pop return PC */
+ 
+ 	/* Test for a continuation and skip all state saving if so... */
+ 	cmpq	$0, %rsi
+ 	jne 	5f
+-	movq	%gs:CPU_KERNEL_STACK,%rcx	/* get old kernel stack top */
++	movq	PERCPU(CPU_KERNEL_STACK),%rcx	/* get old kernel stack top */
+ 	movq	%rbx,KSS_RBX(%rcx)		/* save registers */
+ 	movq	%rbp,KSS_RBP(%rcx)
+ 	movq	%r12,KSS_R12(%rcx)
+@@ -119,13 +121,13 @@ Entry(Switch_context)
+ 5:
+ 	movq	%rdi,%rax			/* return old thread */
+ 	/* new thread in %rdx */
+-	movq    %rdx,%gs:CPU_ACTIVE_THREAD      /* new thread is active */
++	movq    %rdx,PERCPU(CPU_ACTIVE_THREAD)      /* new thread is active */
+ 	movq	TH_KERNEL_STACK(%rdx),%rdx	/* get its kernel stack */
+ 	lea	-IKS_SIZE(%rdx),%rcx
+ 	add	EXT(kernel_stack_size)(%rip),%rcx /* point to stack top */
+ 
+-	movq	%rdx,%gs:CPU_ACTIVE_STACK	/* set current stack */
+-	movq	%rcx,%gs:CPU_KERNEL_STACK	/* set stack top */
++	movq	%rdx,PERCPU(CPU_ACTIVE_STACK)	/* set current stack */
++	movq	%rcx,PERCPU(CPU_KERNEL_STACK)	/* set stack top */
+ 
+ 	movq	KSS_RSP(%rcx),%rsp		/* switch stacks */
+ 	movq	KSS_RBX(%rcx),%rbx		/* restore registers */
+@@ -161,7 +163,8 @@ Entry(Thread_continue)
+  * then runs routine on the interrupt stack.
+  */
+ Entry(Shutdown_context)
+-	movq	%gs:CPU_KERNEL_STACK,%rcx	/* get old kernel stack top */
++	LOAD_CPU_DATA
++	movq	PERCPU(CPU_KERNEL_STACK),%rcx	/* get old kernel stack top */
+ 	movq	%rbx,KSS_RBX(%rcx)		/* save registers */
+ 	movq	%rbp,KSS_RBP(%rcx)
+ 	movq	%r12,KSS_R12(%rcx)
+@@ -172,15 +175,15 @@ Entry(Shutdown_context)
+ 	movq	%r8,KSS_RIP(%rcx)		/* save return PC */
+ 	movq	%rsp,KSS_RSP(%rcx)		/* save SP */
+ 
+-	movq	%gs:CPU_ACTIVE_STACK,%rcx	/* get old kernel stack */
++	movq	PERCPU(CPU_ACTIVE_STACK),%rcx	/* get old kernel stack */
+ 	movq	%rdi,%rax			/* get old thread */
+ 	movq	%rcx,TH_KERNEL_STACK(%rax)	/* save old stack */
+ 
+-	movq	%gs:CPU_INT_STACK_TOP,%rsp 	/* switch to interrupt stack */
++	movq	PERCPU(CPU_INT_STACK_TOP),%rsp 	/* switch to interrupt stack */
+ 
+-	movq	%rsp, %gs:CPU_ACTIVE_STACK
++	movq	%rsp, PERCPU(CPU_ACTIVE_STACK)
+ 	movq	EXT(kernel_stack_size)(%rip),%rcx /* point to stack top */
+-	subq	%rcx, %gs:CPU_ACTIVE_STACK
++	subq	%rcx, PERCPU(CPU_ACTIVE_STACK)
+ 
+ 	pushq   %r8                             /* set up a call frame on new stack */
+ 	pushq   %rbp
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 889cf53..2f6cbcb 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -26,6 +26,12 @@
+ #include <i386/proc_reg.h>
+ #include <i386/machine_routines.h>
+ #include <i386/pmap.h>
++#include <libkern/crypto/register_crypto.h>
++#include <libkern/crypto/rand.h>
++#include <prng/random.h>
++#include <corecrypto/cckprng.h>
++#include <corecrypto/ccdigest.h>
++#include <corecrypto/ccsha2.h>
+ 
+ unsigned long linux64_hook;			/* set by xnu.ko to its upcall before the entry runs */
+ unsigned long linux64_slide;			/* the slide xnu.ko applied (0: the kernel runs where it is linked) */
+@@ -180,6 +186,118 @@ linux64_clock_check(void)
+ 	say_kv("mach_absolute_time, ns (the clock starts at zero)", t3);
+ }
+ 
++/*
++ * The corecrypto provider is a kext (Apple's, from the kernelcache) and no kext is loaded yet, but kmem's random numbers are
++ * wanted at EARLY_BOOT (vm_map_store_crypto_init). This provider has those and nothing else, backed by the host's
++ * generator, and SHA-256 and SHA-512 from the kernel's built-in corecrypto; a caller of any other function finds it null.
++ */
++static void
++linux64_random_generate(crypto_random_ctx_t ctx, void *random, size_t random_size)
++{
++	(void)ctx;
++	linux64_call2(LINUX64_CALL_RANDOM, (unsigned long)random, random_size);
++}
++
++static void
++linux64_random_uniform(crypto_random_ctx_t ctx, uint64_t bound, uint64_t *random)
++{
++	/* rejection sampling: the largest multiple of bound below 2^64 keeps the result uniform */
++	uint64_t r, limit = bound ? UINT64_MAX - (UINT64_MAX % bound) : 0;
++	do {
++		linux64_random_generate(ctx, &r, sizeof(r));
++	} while (bound && r >= limit);
++	*random = bound ? r % bound : r;
++}
++
++static size_t
++linux64_random_kmem_ctx_size(void)
++{
++	return sizeof(uint64_t);
++}
++
++static void
++linux64_random_kmem_init(crypto_random_ctx_t ctx)
++{
++	*(uint64_t *)ctx = 0;
++}
++
++/* the digests are the ones XNU builds in (SHA-256 and SHA-512): what its own boot code (entropy_init and the like) uses */
++static void
++linux64_ccdigest_init(const struct ccdigest_info *di, ccdigest_ctx_t ctx)
++{
++	ccdigest_init(di, ctx);
++}
++
++static void
++linux64_ccdigest_update(const struct ccdigest_info *di, ccdigest_ctx_t ctx, unsigned long len, const void *data)
++{
++	ccdigest_update(di, ctx, len, data);
++}
++
++static void
++linux64_ccdigest_final(const struct ccdigest_info *di, ccdigest_ctx_t ctx, void *digest)
++{
++	di->final(di, ctx, digest);
++}
++
++static void
++linux64_ccdigest(const struct ccdigest_info *di, unsigned long len, const void *data, void *digest)
++{
++	ccdigest_di_decl(di, ctx);
++	ccdigest_init(di, ctx);
++	ccdigest_update(di, ctx, len, data);
++	di->final(di, ctx, digest);
++}
++
++static struct crypto_functions linux64_crypto = {
++	.ccdigest_init_fn = linux64_ccdigest_init,
++	.ccdigest_update_fn = linux64_ccdigest_update,
++	.ccdigest_final_fn = linux64_ccdigest_final,
++	.ccdigest_fn = linux64_ccdigest,
++	.ccsha256_di = &ccsha256_ltc_di,
++	.ccsha512_di = &ccsha512_ltc_di,
++	.random_generate_fn = linux64_random_generate,
++	.random_uniform_fn = linux64_random_uniform,
++	.random_kmem_ctx_size_fn = linux64_random_kmem_ctx_size,
++	.random_kmem_init_fn = linux64_random_kmem_init,
++};
++
++/* The kernel PRNG (read_random) is the host's generator too: nothing to seed, reseed or refresh. */
++static void linux64_prng_init(struct cckprng_ctx *ctx, size_t sn, const void *s, size_t nn, const void *n, cckprng_getentropy g, void *ga)
++{
++	(void)ctx; (void)sn; (void)s; (void)nn; (void)n; (void)g; (void)ga;
++}
++static void linux64_prng_init_with_getentropy(struct cckprng_ctx *ctx, unsigned m, size_t sn, const void *s, size_t nn, const void *n, cckprng_getentropy g, void *ga)
++{
++	(void)ctx; (void)m; (void)sn; (void)s; (void)nn; (void)n; (void)g; (void)ga;
++}
++static void linux64_prng_initgen(struct cckprng_ctx *ctx, unsigned gen_idx)
++{
++	(void)ctx; (void)gen_idx;
++}
++static void linux64_prng_reseed(struct cckprng_ctx *ctx, size_t nbytes, const void *seed)
++{
++	(void)ctx; (void)nbytes; (void)seed;
++}
++static void linux64_prng_refresh(struct cckprng_ctx *ctx)
++{
++	(void)ctx;
++}
++static void linux64_prng_generate(struct cckprng_ctx *ctx, unsigned gen_idx, size_t nbytes, void *out)
++{
++	(void)ctx; (void)gen_idx;
++	linux64_call2(LINUX64_CALL_RANDOM, (unsigned long)out, nbytes);
++}
++static const struct cckprng_funcs linux64_prng_funcs = {
++	.init = linux64_prng_init,
++	.initgen = linux64_prng_initgen,
++	.reseed = linux64_prng_reseed,
++	.refresh = linux64_prng_refresh,
++	.generate = linux64_prng_generate,
++	.init_with_getentropy = linux64_prng_init_with_getentropy,
++};
++static uint64_t linux64_prng_ctx[8];
++
+ /* XNU's kernel PDPT has a new entry (pmap_expand_pdpt): the host installs it in the PDPT the hardware walks */
+ void
+ linux64_pdpt_changed(void)
+@@ -393,6 +511,8 @@ linux64_x86_init(void *arg)
+ 		say("linux64: processor_bootstrap returned\n");
+ 		/* the host runs XNU on one CPU (xnu.ko binds CPU 0): the firmware's count, which ACPI gives on hardware */
+ 		max_cpus_from_firmware = 1;
++		register_crypto_functions(&linux64_crypto);
++		register_and_init_prng((struct cckprng_ctx *)linux64_prng_ctx, &linux64_prng_funcs);
+ 		say("linux64: machine_startup...\n");
+ 		machine_startup();
+ 	}
+diff --git a/osfmk/x86_64/machine_routines_asm.s b/osfmk/x86_64/machine_routines_asm.s
+index c0a1bdc..885b5f0 100644
+--- a/osfmk/x86_64/machine_routines_asm.s
++++ b/osfmk/x86_64/machine_routines_asm.s
+@@ -191,7 +191,8 @@ Entry(call_continuation)
+     movq    %rsi, %r13  /* continuation param */
+     movq    %rdx, %r14  /* wait result */
+ 
+-	movq	%gs:CPU_KERNEL_STACK,%rsp	/* set the stack */
++	LOAD_CPU_DATA
++	movq	PERCPU(CPU_KERNEL_STACK),%rsp	/* set the stack */
+ 	xorq	%rbp,%rbp			/* zero frame pointer */
+ 
+     test    %ecx, %ecx
+@@ -205,7 +206,8 @@ Entry(call_continuation)
+ 	movq	%r14,%rsi			/* wait result */
+ 
+ 	call	*%rcx				/* call continuation */
+-	movq	%gs:CPU_ACTIVE_THREAD,%rdi
++	LOAD_CPU_DATA
++	movq	PERCPU(CPU_ACTIVE_THREAD),%rdi
+ 	call	EXT(thread_terminate)
+ 
+ 

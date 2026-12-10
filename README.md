@@ -10,6 +10,10 @@ memory, timers, files, network and GPU through a small interface module (`fki.ko
 With a stock Ubuntu kernel, `insmod xnu.ko` boots a macOS 27 system disk made by Apple's own installer to the
 desktop: loginwindow, WindowServer, Dock, Finder, Safari and Chrome.
 
+An x86_64 port is under way and does not boot macOS yet: on an x86_64 Linux host, `xnu.ko` boots a kernel collection with
+kexts built from source (corecrypto, pthread) through `kernel_bootstrap` and BSD's startup, up to the root device, in a VM
+test. Everything above is arm64. Status, build and limits: `docs/x86_64-port.md`.
+
 ![macOS and Linux userspace side by side](docs/images/macos-and-linux.jpg)
 
 *One system, two userspaces. Left: a Terminal in the hosted macOS 27.2.1 (`sw_vers`, the Darwin kernel, launchd,

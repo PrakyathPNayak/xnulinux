@@ -1,0 +1,165 @@
+diff --git a/osfmk/i386/proc_reg.h b/osfmk/i386/proc_reg.h
+index 62cd9b2..a774eae 100644
+--- a/osfmk/i386/proc_reg.h
++++ b/osfmk/i386/proc_reg.h
+@@ -210,6 +210,19 @@ __BEGIN_DECLS
+ 
+ #define set_ts() set_cr0(get_cr0() | CR0_TS)
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: Linux owns CR0/CR3/CR4, the descriptor tables, the task register, %gs and the MSRs, and XNU runs on
++ * them. A write that reached the hardware would corrupt the host, silently or by a crash far from here, so under
++ * LINUX64 each such helper ends the run with its own name instead (osfmk/x86_64/linux64.c). A write XNU is meant to
++ * make is re-allowed here, where it is made, once the host's side of it exists.
++ */
++extern void linux64_forbidden(const char *what, uintptr_t arg) __attribute__((noreturn));
++#define LINUX64_FORBID(what, arg)       linux64_forbidden(what, (uintptr_t)(arg))
++#else
++#define LINUX64_FORBID(what, arg)       ((void)0)
++#endif
++
+ static inline uint16_t
+ get_es(void)
+ {
+@@ -249,6 +262,7 @@ get_fs(void)
+ static inline void
+ set_fs(uint16_t fs)
+ {
++	LINUX64_FORBID("set_fs", fs);
+ 	__asm__ volatile ("mov %0, %%fs" : : "r" (fs));
+ }
+ 
+@@ -263,6 +277,7 @@ get_gs(void)
+ static inline void
+ set_gs(uint16_t gs)
+ {
++	LINUX64_FORBID("set_gs", gs);
+ 	__asm__ volatile ("mov %0, %%gs" : : "r" (gs));
+ }
+ 
+@@ -291,6 +306,7 @@ get_cr0(void)
+ static inline void
+ set_cr0(uintptr_t value)
+ {
++	LINUX64_FORBID("set_cr0", value);
+ 	__asm__ volatile ("mov %0, %%cr0" : : "r" (value));
+ }
+ 
+@@ -313,6 +329,7 @@ get_cr3_raw(void)
+ static inline void
+ set_cr3_raw(uintptr_t value)
+ {
++	LINUX64_FORBID("set_cr3_raw", value);
+ 	__asm__ volatile ("mov %0, %%cr3" : : "r" (value));
+ }
+ 
+@@ -327,6 +344,7 @@ get_cr3_base(void)
+ static inline void
+ set_cr3_composed(uintptr_t base, uint16_t pcid, uint64_t preserve)
+ {
++	LINUX64_FORBID("set_cr3_composed", base);
+ 	__asm__ volatile ("mov %0, %%cr3" : : "r" (base | pcid | ( (preserve) << 63) ));
+ }
+ 
+@@ -341,6 +359,7 @@ get_cr4(void)
+ static inline void
+ set_cr4(uintptr_t value)
+ {
++	LINUX64_FORBID("set_cr4", value);
+ 	__asm__ volatile ("mov %0, %%cr4" : : "r" (value));
+ }
+ 
+@@ -369,6 +388,7 @@ get_tr(void)
+ static inline void
+ set_tr(unsigned int seg)
+ {
++	LINUX64_FORBID("set_tr", seg);
+ 	__asm__ volatile ("ltr %0" : : "rm" ((unsigned short)(seg)));
+ }
+ 
+@@ -383,24 +403,28 @@ sldt(void)
+ static inline void
+ lldt(unsigned int seg)
+ {
++	LINUX64_FORBID("lldt", seg);
+ 	__asm__ volatile ("lldt %0" : : "rm" ((unsigned short)(seg)));
+ }
+ 
+ static inline void
+ lgdt(uintptr_t *desc)
+ {
++	LINUX64_FORBID("lgdt", 0);
+ 	__asm__ volatile ("lgdt %0" : : "m" (*desc));
+ }
+ 
+ static inline void
+ lidt(uintptr_t *desc)
+ {
++	LINUX64_FORBID("lidt", 0);
+ 	__asm__ volatile ("lidt %0" : : "m" (*desc));
+ }
+ 
+ static inline void
+ swapgs(void)
+ {
++	LINUX64_FORBID("swapgs", 0);
+ 	__asm__ volatile ("swapgs");
+ }
+ 
+@@ -449,8 +473,13 @@ stac(void)
+ #define rdmsr(msr, lo, hi) \
+ 	__asm__ volatile("rdmsr" : "=a" (lo), "=d" (hi) : "c" (msr))
+ 
++#if defined(LINUX64)
++#define wrmsr(msr, lo, hi) \
++	({ (void)(lo); (void)(hi); LINUX64_FORBID("wrmsr, MSR in the argument", msr); })
++#else
+ #define wrmsr(msr, lo, hi) \
+ 	__asm__ volatile("wrmsr" : : "c" (msr), "a" (lo), "d" (hi))
++#endif
+ 
+ #define rdtsc(lo, hi) \
+ 	__asm__ volatile("lfence; rdtsc" : "=a" (lo), "=d" (hi))
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index a7e1e55..fcb0bf4 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -32,6 +32,37 @@ linux64_call2(enum linux64_call call, unsigned long a1, unsigned long a2)
+ 	return ((unsigned long (*)(unsigned long, unsigned long, unsigned long))linux64_hook)(call, a1, a2);
+ }
+ 
++/*
++ * LINUX64_FORBID() in osfmk/i386/proc_reg.h: XNU reached a write to machine state that is Linux's. Name it and end the
++ * run (LINUX64_CALL_PANIC ends it and does not return).
++ */
++void
++linux64_forbidden(const char *what, uintptr_t arg)
++{
++	char msg[96];
++	unsigned n = 0;
++	const char *p = "linux64: XNU reached ";
++
++	while (*p) {
++		msg[n++] = *p++;
++	}
++	while (*what && n < sizeof(msg) - 24) {
++		msg[n++] = *what++;
++	}
++	p = ", arg 0x";
++	while (*p) {
++		msg[n++] = *p++;
++	}
++	for (int i = 60; i >= 0; i -= 4) {
++		msg[n++] = "0123456789abcdef"[(arg >> i) & 15];
++	}
++	msg[n] = 0;
++	linux64_call2(LINUX64_CALL_PANIC, (unsigned long)msg, (unsigned long)__builtin_return_address(0));
++	for (;;) {
++		__asm__ volatile ("pause");
++	}
++}
++
+ static void
+ say(const char *s)
+ {

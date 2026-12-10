@@ -1,0 +1,293 @@
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index d7e433d..4955856 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -131,7 +131,11 @@ vm_offset_t
+ ml_static_ptovirt(
+ 	vm_offset_t paddr)
+ {
+-#if defined(__x86_64__)
++#if defined(LINUX64) && defined(__x86_64__)
++	extern uint64_t linux64_phys_base;
++	/* the offset from the window's base is what the 32-bit boot_args fields hold, whatever the region's real address */
++	return (vm_offset_t)(((unsigned long)(uint32_t)(paddr - linux64_phys_base)) + VM_MIN_KERNEL_ADDRESS);
++#elif defined(__x86_64__)
+ 	return (vm_offset_t)(((unsigned long) paddr) | VM_MIN_KERNEL_ADDRESS);
+ #else
+ 	return (vm_offset_t)((paddr) | LINEAR_KERNEL_ADDRESS);
+diff --git a/osfmk/i386/pmap.h b/osfmk/i386/pmap.h
+index 4eb51a4..2edb044 100644
+--- a/osfmk/i386/pmap.h
++++ b/osfmk/i386/pmap.h
+@@ -452,7 +452,17 @@ extern uint64_t         pmap_pv_hashlist_cnts;
+ extern uint32_t         pmap_pv_hashlist_max;
+ extern uint32_t         pmap_kernel_text_ps;
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: the kernel image, the boot data and what XNU allocates before its pmap are in the window the host
++ * mapped at VM_MIN_KERNEL_ADDRESS, over a contiguous region of real memory that starts at linux64_phys_base. A static
++ * address's physical address is its offset in the window, from there.
++ */
++extern uint64_t linux64_phys_base;
++#define ID_MAP_VTOP(x)  ((void *)((((uint64_t)(x)) - VM_MIN_KERNEL_ADDRESS) + linux64_phys_base))
++#else
+ #define ID_MAP_VTOP(x)  ((void *)(((uint64_t)(x)) & LOW_4GB_MASK))
++#endif
+ 
+ extern  uint64_t physmap_base, physmap_max;
+ 
+diff --git a/osfmk/mach/i386/vm_param.h b/osfmk/mach/i386/vm_param.h
+index 4936fe4..6e4c141 100644
+--- a/osfmk/mach/i386/vm_param.h
++++ b/osfmk/mach/i386/vm_param.h
+@@ -226,8 +226,18 @@
+ #define VM_KERNEL_POINTER_SIGNIFICANT_BITS 39
+ #define VM_MIN_KERNEL_ADDRESS           ((vm_offset_t) 0xFFFFFF8000000000UL)
+ #define VM_MIN_KERNEL_PAGE              ((ppnum_t)0)
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: XNU's kernel range is the first 256 GiB of PML4 slot 511, whose page below it Linux shares among all its
++ * address spaces. Above it are XNU's physical map (osfmk/x86_64/linux64.c), then Linux's own top two GiB (kernel text,
++ * modules). There is no basement below the range: that is Linux's PML4 slot 510.
++ */
++#define VM_MIN_KERNEL_AND_KEXT_ADDRESS  VM_MIN_KERNEL_ADDRESS
++#define VM_MAX_KERNEL_ADDRESS           ((vm_offset_t) (0xFFFFFF8000000000UL + (256UL << 30) - 0x1000UL))
++#else
+ #define VM_MIN_KERNEL_AND_KEXT_ADDRESS  (VM_MIN_KERNEL_ADDRESS - 0x80000000ULL)
+ #define VM_MAX_KERNEL_ADDRESS           ((vm_offset_t) 0xFFFFFFFFFFFFEFFFUL)
++#endif
+ #define VM_MAX_KERNEL_ADDRESS_EFI32     ((vm_offset_t) 0xFFFFFF80FFFFEFFFUL)
+ #define KEXT_ALLOC_MAX_OFFSET           (2 * 1024 * 1024 * 1024UL)
+ #define KEXT_ALLOC_BASE(x)              ((x) - KEXT_ALLOC_MAX_OFFSET)
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 6448adf..5262262 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -25,6 +25,7 @@
+ #include <kern/startup.h>
+ #include <i386/proc_reg.h>
+ #include <i386/machine_routines.h>
++#include <i386/pmap.h>
+ 
+ unsigned long linux64_hook;			/* set by xnu.ko to its upcall before the entry runs */
+ unsigned long linux64_slide;			/* the slide xnu.ko applied (0: the kernel runs where it is linked) */
+@@ -142,6 +143,7 @@ linux64_kprintf_check(void)
+ }
+ 
+ extern void kernel_startup_bootstrap(void);
++extern void i386_vm_init(uint64_t, boolean_t, boot_args *);
+ extern void timer_call_init(void);
+ extern void cpu_init(void);
+ extern void pal_i386_init(void);
+@@ -201,6 +203,7 @@ linux64_percpu_check(void)
+  */
+ static boot_args linux64_boot_args;
+ static EfiMemoryRange linux64_memmap[1];
++uint64_t linux64_phys_base;
+ extern const char version[];
+ uint64_t linux64_tsc_hz;
+ 
+@@ -215,26 +218,123 @@ linux64_platform_check(const struct linux64_x86_boot *b)
+ 	ba->Version = 2;
+ 	ba->efiMode = 64;
+ 	strlcpy(ba->CommandLine, b->cmdline, sizeof(ba->CommandLine));
+-	ba->kaddr = (uint32_t)b->image_pa;
++	linux64_phys_base = b->phys_base;
++	ba->kaddr = (uint32_t)(b->phys_base + b->image_pa);
+ 	ba->ksize = (uint32_t)b->image_size;
+-	ba->deviceTreeP = (uint32_t)b->dt_pa;
++	ba->deviceTreeP = (uint32_t)(b->phys_base + b->dt_pa);
+ 	ba->deviceTreeLength = (uint32_t)b->dt_len;
+ 	ba->PhysicalMemorySize = b->mem_size;
+ 	linux64_tsc_hz = b->tsc_hz;
+-	/* the memory XNU may use, as the one region of an EFI memory map (physical addresses are offsets in the window) */
+-	linux64_memmap[0].Type = kEfiConventionalMemory;
+-	linux64_memmap[0].PhysicalStart = b->mem_base;
+-	linux64_memmap[0].NumberOfPages = b->mem_size >> 12;
+-	ba->MemoryMap = (uint32_t)((uintptr_t)linux64_memmap - VM_MIN_KERNEL_ADDRESS);
+-	ba->MemoryMapSize = sizeof(linux64_memmap);
+-	ba->MemoryMapDescriptorSize = sizeof(EfiMemoryRange);
+-	ba->MemoryMapDescriptorVersion = 1;
+ 	say_kv("boot_args: kernel at", ba->kaddr);
+ 	say_kv("boot_args: device tree at", ba->deviceTreeP);
+ 	PE_init_platform(FALSE, ba);
+ 	say_kv("device tree accepted: /chosen found (kSuccess = 1)", (unsigned long)SecureDTLookupEntry(NULL, "/chosen", &chosen));
+ }
+ 
++extern pd_entry_t *KPTphys;
++extern pd_entry_t *IdlePTD;
++extern pdpt_entry_t *IdlePDPT;
++extern pml4_entry_t *IdlePML4;
++extern uint64_t physmap_base, physmap_max;
++extern char *physfree;
++extern uint64_t first_avail;
++
++#define LINUX64_PHYSMAP_PDPT_SLOT 256	/* XNU's physical map: PDPT slot 256 on, 256 GiB above the window's base (Linux's are 510 and 511) */
++
++static void *
++linux64_alloc_pages(int npages)
++{
++	void *p = physfree;
++
++	bzero(p, (size_t)npages * PAGE_SIZE);
++	physfree += (size_t)npages * PAGE_SIZE;
++	return p;
++}
++
++/*
++ * Idle_PTs_init for a hosted kernel (vstart calls the original): XNU's kernel page tables, made in the boot memory and not
++ * loaded. The window is XNU's kernel range, so the tables describe it as it is -- the static region by 4K pages, over the
++ * region's real memory -- and the physical map (a page for each GiB of real memory the region touches, in 2 MiB pages)
++ * above it. xnu.ko installs XNU's PDPT entries into the PDPT Linux's page tables share (LINUX64_CALL_KERNEL_TABLES);
++ * CR3 stays Linux's. XNU's PDPT slots 510 and 511 stay empty: they are Linux's.
++ */
++static void
++linux64_idle_pts_init(const struct linux64_x86_boot *b)
++{
++	uint64_t region_pa = b->phys_base, region_end = b->phys_base + b->mem_base + b->mem_size;
++	uint64_t g, first_g = region_pa >> PDPTSHIFT, last_g = (region_end - 1) >> PDPTSHIFT;
++
++	physfree = (char *)(VM_MIN_KERNEL_ADDRESS + b->mem_base);
++	KPTphys = linux64_alloc_pages(NKPT);
++	IdlePTD = linux64_alloc_pages(NPGPTD);
++	IdlePDPT = linux64_alloc_pages(1);
++	IdlePML4 = linux64_alloc_pages(1);
++
++	for (g = first_g; g <= last_g; g++) {
++		pd_entry_t *pd = linux64_alloc_pages(1);
++		uint64_t pa = g << PDPTSHIFT, end = (g + 1) << PDPTSHIFT;
++
++		for (unsigned i = 0; i < NPDPG; i++, pa += NBPD) {
++			if (pa < (region_pa & ~(NBPD - 1)) || pa >= region_end || pa >= end) {
++				continue;
++			}
++			pd[i] = pa | INTEL_PTE_PS | INTEL_PTE_VALID | INTEL_PTE_NX | INTEL_PTE_WRITE;
++		}
++		IdlePDPT[LINUX64_PHYSMAP_PDPT_SLOT + (g - first_g)] = (uint64_t)ID_MAP_VTOP(pd) | INTEL_PTE_VALID | INTEL_PTE_NX | INTEL_PTE_WRITE;
++	}
++
++	/* the static range: 4K pages from the window's base to the end of what is allocated, over the region */
++	uint64_t npages = ((uint64_t)physfree - VM_MIN_KERNEL_ADDRESS) >> PAGE_SHIFT;
++
++	assert(npages <= (uint64_t)NKPT * PTE_PER_PAGE);
++	for (uint64_t i = 0; i < npages; i++) {
++		KPTphys[i] = (region_pa + (i << PAGE_SHIFT)) | INTEL_PTE_WRITE | INTEL_PTE_VALID;
++	}
++	for (int i = 0; i < NKPT; i++) {
++		IdlePTD[i] = (uint64_t)ID_MAP_VTOP((char *)KPTphys + (size_t)i * PAGE_SIZE) | INTEL_PTE_WRITE | INTEL_PTE_VALID;
++	}
++	for (int i = 0; i < NPGPTD; i++) {
++		IdlePDPT[i] = (uint64_t)ID_MAP_VTOP((char *)IdlePTD + (size_t)i * PAGE_SIZE) | INTEL_PTE_WRITE | INTEL_PTE_VALID;
++	}
++	IdlePML4[KERNEL_PML4_INDEX] = (uint64_t)ID_MAP_VTOP(IdlePDPT) | INTEL_PTE_WRITE | INTEL_PTE_VALID;
++
++	physmap_base = KVADDR(KERNEL_PML4_INDEX, LINUX64_PHYSMAP_PDPT_SLOT, 0, 0) - (first_g << PDPTSHIFT);
++	physmap_max = physmap_base + ((last_g + 1) << PDPTSHIFT);
++	first_avail = (uint64_t)ID_MAP_VTOP(physfree);
++
++	/* the memory XNU may use: what follows the tables, as the one region of an EFI memory map */
++	linux64_memmap[0].Type = kEfiConventionalMemory;
++	linux64_memmap[0].PhysicalStart = first_avail;
++	linux64_memmap[0].NumberOfPages = (region_end - first_avail) >> PAGE_SHIFT;
++	linux64_boot_args.MemoryMap = (uint32_t)((uintptr_t)linux64_memmap - VM_MIN_KERNEL_ADDRESS + region_pa);
++	linux64_boot_args.MemoryMapSize = sizeof(linux64_memmap);
++	linux64_boot_args.MemoryMapDescriptorSize = sizeof(EfiMemoryRange);
++	linux64_boot_args.MemoryMapDescriptorVersion = 1;
++
++	say_kv("page tables: PML4 at (real)", (unsigned long)ID_MAP_VTOP(IdlePML4));
++	say_kv("page tables: first free memory (real)", first_avail);
++	say_kv("physical map base", physmap_base);
++}
++
++
++/*
++ * XNU's tables are the ones the hardware walks in its range now (the host installed them): the static region, read through
++ * the window, and the same memory, read through the physical map, are one.
++ */
++static void
++linux64_tables_check(void)
++{
++	static volatile uint64_t probe = 0x0123456789abcdefULL;
++	uint64_t pa = (uint64_t)ID_MAP_VTOP(&probe);
++	volatile uint64_t *alias = (volatile uint64_t *)(physmap_base + pa);
++
++	say_kv("XNU's tables: a static word, through the window", probe);
++	say_kv("XNU's tables: the same word, through the physical map", *alias);
++	*alias = 0xfedcba9876543210ULL;
++	say_kv("XNU's tables: written through the physical map, read through the window", probe);
++	probe = 0x0123456789abcdefULL;
++}
++
+ /*
+  * The entry xnu.ko runs, with interrupts and preemption off on a Linux stack, on Linux's CPU 0. The machine layer does
+  * not exist yet beyond finding the per-CPU data and the platform: it checks those, and ends the run.
+@@ -256,12 +356,18 @@ linux64_x86_init(void *arg)
+ 		say("linux64: kernel_startup_bootstrap...\n");
+ 		kernel_startup_bootstrap();
+ 		say("linux64: kernel_startup_bootstrap returned\n");
++		linux64_idle_pts_init((const struct linux64_x86_boot *)arg);
++		linux64_call2(LINUX64_CALL_KERNEL_TABLES, (unsigned long)IdlePDPT, 0);
++		linux64_tables_check();
+ 		timer_call_init();
+ 		cpu_init();
+ 		kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
+ 		PE_init_printf(FALSE);
+ 		kprintf("version = %s\n", version);
+ 		kprintf("kprintf initialized: PE_kputc is %p, pal_serial_putc %p\n", (void *)PE_kputc, (void *)pal_serial_putc);
++		say("linux64: i386_vm_init...\n");
++		i386_vm_init(0, TRUE, &linux64_boot_args);
++		say("linux64: i386_vm_init returned\n");
+ 	}
+ 	linux64_call2(LINUX64_CALL_HALT, 0, 0);
+ }
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+index 1827a78..cc964a5 100644
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -317,7 +317,9 @@ pmap_cpu_init(void)
+ {
+ 	cpu_data_t      *cdp = current_cpu_datap();
+ 
++#if !defined(LINUX64)
+ 	set_cr4(get_cr4() | CR4_PGE);
++#endif
+ 
+ 	/*
+ 	 * Initialize the per-cpu, TLB-related fields.
+@@ -329,6 +331,11 @@ pmap_cpu_init(void)
+ 	cdp->cpu_task_map = TASK_MAP_64BIT;
+ 
+ 	pmap_pcid_configure();
++#if defined(LINUX64)
++	/* hosted by xnu.ko: CR4 is Linux's; what it has set is what protects XNU's kernel mappings too */
++	pmap_smep_enabled = (get_cr4() & CR4_SMEP) != 0;
++	pmap_smap_enabled = (get_cr4() & CR4_SMAP) != 0;
++#else
+ 	if (cpuid_leaf7_features() & CPUID_LEAF7_FEATURE_SMEP) {
+ 		pmap_smep_enabled = TRUE;
+ #if     DEVELOPMENT || DEBUG
+@@ -354,6 +361,8 @@ pmap_cpu_init(void)
+ 		}
+ 	}
+ 
++#endif
++
+ #if !CONFIG_CPU_COUNTERS
+ 	if (cdp->cpu_fixed_pmcs_enabled) {
+ 		boolean_t enable = TRUE;
+diff --git a/osfmk/x86_64/pmap_pcid.c b/osfmk/x86_64/pmap_pcid.c
+index 04131ed..a4a1a26 100644
+--- a/osfmk/x86_64/pmap_pcid.c
++++ b/osfmk/x86_64/pmap_pcid.c
+@@ -77,6 +77,10 @@ pmap_pcid_configure(void)
+ 		printf("PMAP: PCID feature disabled, %u\n", pmap_pcid_disabled);
+ 		kprintf("PMAP: PCID feature disabled %u\n", pmap_pcid_disabled);
+ 	}
++#if defined(LINUX64)
++	/* hosted by xnu.ko: CR3 and CR4 are Linux's, and XNU's pmap switches neither, so there are no PCIDs to manage */
++	pmap_pcid_disabled = TRUE;
++#endif
+ 	/* no_shared_cr3+PCID is currently unsupported */
+ 
+ #if     DEBUG

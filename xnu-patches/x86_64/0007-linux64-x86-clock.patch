@@ -1,0 +1,102 @@
+diff --git a/osfmk/i386/tsc.c b/osfmk/i386/tsc.c
+index 3addcb6..50092c8 100644
+--- a/osfmk/i386/tsc.c
++++ b/osfmk/i386/tsc.c
+@@ -135,11 +135,33 @@ EFI_get_frequency(const char *prop)
+  * Initialize the various conversion factors needed by code referencing
+  * the TSC.
+  */
++#if defined(LINUX64)
++extern uint64_t linux64_tsc_hz;
++#endif
++
+ void
+ tsc_init(void)
+ {
+ 	boolean_t       N_by_2_bus_ratio = FALSE;
+ 
++#if defined(LINUX64)
++	/*
++	 * Hosted by xnu.ko: the host knows the counter's frequency (linux64_tsc_hz, from linux64_x86_boot), where the hardware
++	 * tells XNU through CPUID leaf 0x15, MSRs or EFI data that a hosted kernel has none of. Counter and bus are one clock
++	 * here, as in the Skylake case below.
++	 */
++	busFreq = tscFreq = linux64_tsc_hz;
++	assert(tscFreq != 0);
++	busFCvtt2n = ((1 * Giga) << 32) / busFreq;
++	busFCvtn2t = 0xFFFFFFFFFFFFFFFFULL / busFCvtt2n;
++	bus2tsc = 1;
++	tscGranularity = 1;
++	tscFCvtn2t = busFCvtn2t;
++	tscFCvtt2n = busFCvtt2n;
++	kprintf(" TSC: Frequency = %6d.%06dMHz (from the host)\n", (uint32_t)(tscFreq / Mega), (uint32_t)(tscFreq % Mega));
++	return;
++#endif
++
+ 	if (cpuid_vmm_present()) {
+ 		kprintf("VMM vendor %s TSC frequency %u KHz bus frequency %u KHz\n",
+ 		    cpuid_vmm_family_string(),
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 7d6b4c4..f34fa67 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -131,6 +131,35 @@ linux64_kprintf_check(void)
+ 	kprintf("kprintf: XNU's own, %d %s 0x%llx\n", 42, "ok", 0x1122334455667788ULL);
+ }
+ 
++extern void pal_i386_init(void);
++extern void tsc_init(void);
++extern void rtclock_early_init(void);
++extern uint64_t mach_absolute_time(void);
++extern cpu_data_t *cpu_data_alloc(boolean_t);
++
++/*
++ * The boot CPU's data (vstart's cpu_data_alloc(TRUE)), then the clock as i386_init brings it up (pal_i386_init, tsc_init,
++ * rtclock_early_init): mach_absolute_time() runs from the host's counter frequency and counts up.
++ */
++static void
++linux64_clock_check(void)
++{
++	cpu_data_t *cdp = cpu_data_alloc(TRUE);
++	uint64_t t1, t2, t3;
++
++	say_kv("cpu_data_alloc(TRUE) returned the boot CPU's data", cdp == cpu_data_ptr[0]);
++	pal_i386_init();
++	tsc_init();
++	rtclock_early_init();
++	t1 = mach_absolute_time();
++	t2 = mach_absolute_time();
++	for (volatile int i = 0; i < 100000; i++) {
++	}
++	t3 = mach_absolute_time();
++	say_kv("mach_absolute_time counts up (1 = yes)", t2 >= t1 && t3 > t2);
++	say_kv("mach_absolute_time, ns (the clock starts at zero)", t3);
++}
++
+ static void
+ linux64_percpu_check(void)
+ {
+@@ -158,6 +187,7 @@ linux64_percpu_check(void)
+  * what XNU takes is shown by looking up "/chosen" in it.
+  */
+ static boot_args linux64_boot_args;
++uint64_t linux64_tsc_hz;
+ 
+ static void
+ linux64_platform_check(const struct linux64_x86_boot *b)
+@@ -175,6 +205,7 @@ linux64_platform_check(const struct linux64_x86_boot *b)
+ 	ba->deviceTreeP = (uint32_t)b->dt_pa;
+ 	ba->deviceTreeLength = (uint32_t)b->dt_len;
+ 	ba->PhysicalMemorySize = b->mem_size;
++	linux64_tsc_hz = b->tsc_hz;
+ 	say_kv("boot_args: kernel at", ba->kaddr);
+ 	say_kv("boot_args: device tree at", ba->deviceTreeP);
+ 	PE_init_platform(FALSE, ba);
+@@ -198,6 +229,7 @@ linux64_x86_init(void *arg)
+ 		linux64_percpu_check();
+ 		linux64_platform_check((const struct linux64_x86_boot *)arg);
+ 		linux64_kprintf_check();
++		linux64_clock_check();
+ 	}
+ 	linux64_call2(LINUX64_CALL_HALT, 0, 0);
+ }

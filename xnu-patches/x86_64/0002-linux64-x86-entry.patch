@@ -1,0 +1,61 @@
+diff --git a/osfmk/conf/files.x86_64 b/osfmk/conf/files.x86_64
+index c95fc52..335b7c7 100644
+--- a/osfmk/conf/files.x86_64
++++ b/osfmk/conf/files.x86_64
+@@ -6,6 +6,7 @@ osfmk/vm/vm_apple_protect.c	 standard
+ 
+ #osfmk/x86_64/hi_res_clock_map.c 	optional hi_res_clock
+ 
++osfmk/x86_64/linux64.c	standard
+ osfmk/x86_64/pmap.c		standard
+ osfmk/i386/pmap_x86_common.c	standard
+ osfmk/i386/pmap_common.c	standard
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+new file mode 100644
+index 0000000..d80e0a1
+--- /dev/null
++++ b/osfmk/x86_64/linux64.c
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: APSL-2.0
++/*
++ * Copyright (c) 2026 xnulinux contributors. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ * This file contains Original Code and/or Modifications of Original Code as defined in and that are subject to the Apple
++ * Public Source License Version 2.0 (the 'License'). You may not use this file except in compliance with the License.
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++/*
++ * The x86_64 LINUX64 machine layer, first piece: what xnu.ko finds in the image and how the image calls the host.
++ *
++ * XNU runs in Linux's address space, on Linux's page tables, descriptor tables and %gs (xnu.ko maps the kernel at its
++ * link address and calls linux64_x86_init through xnu_world_call): the 32-bit boot path (pstart) and the machine
++ * state it builds are not used. linux64_hook is the host's upcall (linux64_abi.h): stage in %rdi, arguments in %rsi and
++ * %rdx, the answer in %rax, 0 to go on.
++ */
++#include <linux64/linux64_abi.h>
++
++unsigned long linux64_hook;			/* set by xnu.ko to its upcall before the entry runs */
++unsigned long linux64_slide;			/* the slide xnu.ko applied (0: the kernel runs where it is linked) */
++const unsigned int linux64_abi_version = LINUX64_ABI_VERSION;
++unsigned int linux64_host_abi_version;		/* set by xnu.ko: the ABI it implements */
++unsigned int linux64_host_events;		/* the host's events not taken yet (LINUX64_EVENT_*) */
++unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
++
++static unsigned long
++linux64_call2(enum linux64_call call, unsigned long a1, unsigned long a2)
++{
++	return ((unsigned long (*)(unsigned long, unsigned long, unsigned long))linux64_hook)(call, a1, a2);
++}
++
++/*
++ * The entry xnu.ko runs, with interrupts and preemption off on a Linux stack. It touches no per-CPU data, so it needs
++ * nothing of the machine layer yet: it says it ran, and ends the run.
++ */
++void
++linux64_x86_init(void *boot_args)
++{
++	(void)boot_args;
++	linux64_call2(LINUX64_CALL_KPRINTF, (unsigned long)"linux64: XNU x86_64 entered by xnu.ko\n", 0);
++	linux64_call2(LINUX64_CALL_HALT, 0, 0);
++}

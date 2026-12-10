@@ -26,7 +26,7 @@
 #define LINUX64_ABI_VERSION 8
 
 enum linux64_call {
-	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
+	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table (x86_64: its PDPT); the host installs its kernel-range entries */
 	LINUX64_CALL_KMAP           = 211,	/* EL0 host: a1 = struct linux64_map_req: map [va, va+size) -> pa in high window */
 	LINUX64_CALL_KUNMAP         = 212,	/* EL0 host: a1 = struct linux64_map_req: unmap [va, va+size) from high window */
 	LINUX64_CALL_KFLUSH         = 213,	/* EL0 host: flush high window TLB */
@@ -227,6 +227,21 @@ struct linux64_chan_req {
  * behind it.
  */
 #define LINUX64_EVENT_CHAN(n) (1U << (n))
+
+/*
+ * x86_64: what xnu.ko tells XNU's entry (linux64_x86_init's argument), where arm64 builds XNU's boot_args itself. All
+ * addresses are XNU "physical" ones: an offset in the window xnu.ko maps at XNU's link base, so that XNU's x86 rule that a
+ * kernel address is its physical address ORed with 0xffffff8000000000 holds. The device tree is the arm64 side's
+ * flattened format and sits in the boot data after the image.
+ */
+struct linux64_x86_boot {
+	__UINT64_TYPE__ image_pa, image_size;	/* the kernel's text to the end of its data (boot_args kaddr, ksize) */
+	__UINT64_TYPE__ mem_base, mem_size;	/* the memory XNU may use: what follows the boot data */
+	__UINT64_TYPE__ dt_pa, dt_len;		/* the device tree */
+	__UINT64_TYPE__ phys_base;		/* the real physical address of what XNU's window shows at offset 0 (the region's start) */
+	__UINT64_TYPE__ tsc_hz;			/* the time stamp counter's frequency: what tsc_init would work out from the hardware */
+	char cmdline[256];
+};
 
 struct linux64_assert_info {
 	const char *file;

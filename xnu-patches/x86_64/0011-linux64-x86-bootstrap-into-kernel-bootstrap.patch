@@ -1,0 +1,291 @@
+diff --git a/osfmk/i386/AT386/model_dep.c b/osfmk/i386/AT386/model_dep.c
+index ab30d3e..942eb3f 100644
+--- a/osfmk/i386/AT386/model_dep.c
++++ b/osfmk/i386/AT386/model_dep.c
+@@ -595,9 +595,15 @@ machine_init(void)
+ 	/*
+ 	 * Initialize EFI runtime services.
+ 	 */
++#if !defined(LINUX64)
++	/* hosted by xnu.ko: Linux owns the firmware; the host gives XNU no EFI system table */
+ 	efi_init();
++#endif
+ 
++#if !defined(LINUX64)
++	/* hosted by xnu.ko: the local APIC is Linux's, and XNU runs on the one CPU the host binds it to */
+ 	smp_init();
++#endif
+ 
+ 	/*
+ 	 * Set up to use floating point.
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+index d66e3f8..350cd0c 100644
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -530,7 +530,11 @@ Idle_PTs_release(vm_offset_t start, vm_offset_t end)
+ 	for (i = index_start; i < index_limit; ++i) {
+ 		IdlePTD[i] = 0;
+ 	}
++#if defined(LINUX64)
++	linux64_flush_tlb();
++#else
+ 	set_cr3_raw(get_cr3_raw());
++#endif
+ 
+ 	/*
+ 	 * Remember these PFNs to be released later in pmap_lowmem_finalize()
+diff --git a/osfmk/i386/mp_desc.c b/osfmk/i386/mp_desc.c
+index 9d70163..98660e5 100644
+--- a/osfmk/i386/mp_desc.c
++++ b/osfmk/i386/mp_desc.c
+@@ -371,6 +371,14 @@ cpu_desc_init(cpu_data_t *cdp)
+ {
+ 	cpu_desc_index_t        *cdi = &cdp->cpu_desc_index;
+ 
++#if defined(LINUX64)
++	/*
++	 * Hosted by xnu.ko: the GDT, IDT, LDT and TSS are Linux's, loaded and double-mapped by Linux. XNU builds none
++	 * of its own, and its trap and system call entries are not installed yet (the host handles them).
++	 */
++	(void)cdi;
++	return;
++#endif
+ 	if (cdp == cpu_data_master) {
+ 		/*
+ 		 * Populate the double-mapped 'u' and base 'b' fields in the
+@@ -468,6 +476,11 @@ cpu_desc_load(cpu_data_t *cdp)
+ {
+ 	cpu_desc_index_t        *cdi = &cdp->cpu_desc_index;
+ 
++#if defined(LINUX64)
++	/* Linux's tables and GS base stay loaded: see cpu_desc_init() */
++	(void)cdi;
++	return;
++#endif
+ 	postcode(CPU_DESC_LOAD_ENTRY);
+ 
+ 	/* Stuff the kernel per-cpu data area address into the MSRs */
+@@ -509,6 +522,10 @@ cpu_syscall_init(cpu_data_t *cdp)
+ {
+ #pragma unused(cdp)
+ 
++#if defined(LINUX64)
++	/* the MSRs for system calls are Linux's: see cpu_desc_init() */
++	return;
++#endif
+ 	wrmsr64(MSR_IA32_SYSENTER_CS, SYSENTER_CS);
+ 	wrmsr64(MSR_IA32_SYSENTER_EIP, DBLMAP((uintptr_t) hi64_sysenter));
+ 	wrmsr64(MSR_IA32_SYSENTER_ESP, current_cpu_datap()->cpu_desc_index.cdi_sstku);
+@@ -796,10 +813,13 @@ cpu_data_realloc(void)
+ 	 */
+ 	istate = ml_set_interrupts_enabled(FALSE);
+ 	cpu_data_ptr[0] = cdp;
++#if !defined(LINUX64)
++	/* hosted by xnu.ko: the TSS and GS base are Linux's, and the per-CPU data is found from the CPU number */
+ 	master_ktss64.ist2 = DBLMAP((uintptr_t) cfstk);
+ 	master_ktss64.ist1 = DBLMAP((uintptr_t) cfstk - sizeof(x86_64_intr_stack_frame_t));
+ 	wrmsr64(MSR_IA32_GS_BASE, (uintptr_t) cdp);
+ 	wrmsr64(MSR_IA32_KERNEL_GS_BASE, (uintptr_t) cdp);
++#endif
+ 	(void) ml_set_interrupts_enabled(istate);
+ 
+ 	kprintf("Reallocated master cpu data: %p,"
+diff --git a/osfmk/i386/proc_reg.h b/osfmk/i386/proc_reg.h
+index a774eae..48a3e12 100644
+--- a/osfmk/i386/proc_reg.h
++++ b/osfmk/i386/proc_reg.h
+@@ -341,6 +341,25 @@ get_cr3_base(void)
+ 	return cr3 & ~(0xFFFULL);
+ }
+ 
++#if defined(LINUX64)
++/*
++ * Flush this CPU's TLB, global entries too, as Linux does (native_flush_tlb_global): XNU's flushes are CR3 reloads and
++ * CR4.PGE toggles, which LINUX64_FORBID() stops because CR3 and CR4 are Linux's. The values do not change here.
++ */
++static inline void
++linux64_flush_tlb(void)
++{
++	uintptr_t cr4;
++	__asm__ volatile ("mov %%cr4, %0" : "=r" (cr4));
++	if (cr4 & CR4_PGE) {
++		__asm__ volatile ("mov %0, %%cr4; mov %1, %%cr4" : : "r" (cr4 & ~(uintptr_t)CR4_PGE), "r" (cr4) : "memory");
++	} else {
++		uintptr_t cr3;
++		__asm__ volatile ("mov %%cr3, %0; mov %0, %%cr3" : "=r" (cr3) : : "memory");
++	}
++}
++#endif
++
+ static inline void
+ set_cr3_composed(uintptr_t base, uint16_t pcid, uint64_t preserve)
+ {
+diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
+index 74b028f..61b52b6 100644
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -1870,6 +1870,14 @@ kalloc_type_view_init_fixed(void)
+ 	kt_count = kalloc_type_view_parse(KTV_FIXED);
+ 	assert(kt_count < KALLOC_TYPE_SIZE_MASK);
+ 
++	/*
++	 * Hosted by xnu.ko: without Apple's clang every type summarizes as data, so every view went to the data heap
++	 * while parsing and none is left to build typed zones from.
++	 */
++	if (kt_count == 0) {
++		return;
++	}
++
+ #if MACH_ASSERT
+ 	vm_size_t sig_slist_size = (size_t) kt_count * sizeof(uint16_t);
+ 	vm_size_t kt_buffer_size = (size_t) kt_count * sizeof(kalloc_type_view_t);
+@@ -1990,6 +1998,14 @@ kalloc_type_view_init_var(void)
+ 	kt_count = kalloc_type_view_parse(KTV_VAR);
+ 	assert(kt_count < UINT32_MAX);
+ 
++	/*
++	 * Hosted by xnu.ko: without Apple's clang every type summarizes as data, so every view went to the data heap
++	 * while parsing and none is left to build typed zones from.
++	 */
++	if (kt_count == 0) {
++		return;
++	}
++
+ #if MACH_ASSERT
+ 	vm_size_t sig_slist_size = (size_t) kt_count * sizeof(uint32_t);
+ 	vm_size_t kt_buffer_size = (size_t) kt_count * sizeof(kalloc_type_views_t);
+diff --git a/osfmk/kern/kext_alloc.c b/osfmk/kern/kext_alloc.c
+index 119c6c7..43ebe96 100644
+--- a/osfmk/kern/kext_alloc.c
++++ b/osfmk/kern/kext_alloc.c
+@@ -44,6 +44,15 @@
+ #include <vm/vm_kern_xnu.h>
+ #include <vm/vm_map_xnu.h>
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: there is no basement below the kernel's base for kexts (that is Linux's PML4 slot); they are allocated
++ * in the kernel map itself, as where the option is off.
++ */
++#undef CONFIG_KEXT_BASEMENT
++#define CONFIG_KEXT_BASEMENT 0
++#endif
++
+ #define KASLR_IOREG_DEBUG 0
+ 
+ 
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 5262262..889cf53 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -143,6 +143,11 @@ linux64_kprintf_check(void)
+ }
+ 
+ extern void kernel_startup_bootstrap(void);
++extern thread_t thread_bootstrap(void);
++extern void processor_bootstrap(void);
++extern void machine_startup(void);
++extern unsigned int max_cpus_from_firmware;
++extern void machine_set_current_thread(thread_t);
+ extern void i386_vm_init(uint64_t, boolean_t, boot_args *);
+ extern void timer_call_init(void);
+ extern void cpu_init(void);
+@@ -175,6 +180,13 @@ linux64_clock_check(void)
+ 	say_kv("mach_absolute_time, ns (the clock starts at zero)", t3);
+ }
+ 
++/* XNU's kernel PDPT has a new entry (pmap_expand_pdpt): the host installs it in the PDPT the hardware walks */
++void
++linux64_pdpt_changed(void)
++{
++	linux64_call2(LINUX64_CALL_KERNEL_TABLES, (unsigned long)IdlePDPT, 0);
++}
++
+ static void
+ linux64_percpu_check(void)
+ {
+@@ -237,6 +249,7 @@ extern pdpt_entry_t *IdlePDPT;
+ extern pml4_entry_t *IdlePML4;
+ extern uint64_t physmap_base, physmap_max;
+ extern char *physfree;
++extern uint64_t early_random(void);
+ extern uint64_t first_avail;
+ 
+ #define LINUX64_PHYSMAP_PDPT_SLOT 256	/* XNU's physical map: PDPT slot 256 on, 256 GiB above the window's base (Linux's are 510 and 511) */
+@@ -264,6 +277,9 @@ linux64_idle_pts_init(const struct linux64_x86_boot *b)
+ 	uint64_t region_pa = b->phys_base, region_end = b->phys_base + b->mem_base + b->mem_size;
+ 	uint64_t g, first_g = region_pa >> PDPTSHIFT, last_g = (region_end - 1) >> PDPTSHIFT;
+ 
++	/* as Idle_PTs_init: the first call sets up the early random generator, which zalloc and others read from later on */
++	(void)early_random();
++
+ 	physfree = (char *)(VM_MIN_KERNEL_ADDRESS + b->mem_base);
+ 	KPTphys = linux64_alloc_pages(NKPT);
+ 	IdlePTD = linux64_alloc_pages(NPGPTD);
+@@ -368,6 +384,17 @@ linux64_x86_init(void *arg)
+ 		say("linux64: i386_vm_init...\n");
+ 		i386_vm_init(0, TRUE, &linux64_boot_args);
+ 		say("linux64: i386_vm_init returned\n");
++		PE_init_platform(TRUE, &linux64_boot_args);
++		PE_create_console();
++		thread_t thread = thread_bootstrap();
++		machine_set_current_thread(thread);
++		say_kv("thread_bootstrap: the boot CPU's thread", (unsigned long)current_thread_volatile());
++		processor_bootstrap();
++		say("linux64: processor_bootstrap returned\n");
++		/* the host runs XNU on one CPU (xnu.ko binds CPU 0): the firmware's count, which ACPI gives on hardware */
++		max_cpus_from_firmware = 1;
++		say("linux64: machine_startup...\n");
++		machine_startup();
+ 	}
+ 	linux64_call2(LINUX64_CALL_HALT, 0, 0);
+ }
+diff --git a/osfmk/x86_64/pmap.c b/osfmk/x86_64/pmap.c
+index cc964a5..c16879f 100644
+--- a/osfmk/x86_64/pmap.c
++++ b/osfmk/x86_64/pmap.c
+@@ -2283,6 +2283,14 @@ pmap_expand_pdpt(pmap_t map, vm_map_offset_t vaddr, unsigned int options)
+ 	    | (is_ept ? (INTEL_EPT_EX | INTEL_EPT_UEX) : INTEL_PTE_USER)
+ 	    | PTE_WRITE(is_ept));
+ 
++#if defined(LINUX64)
++	/* hosted by xnu.ko: the hardware walks the PDPT Linux's address spaces share, which the host fills from XNU's */
++	if (map == kernel_pmap) {
++		extern void linux64_pdpt_changed(void);
++		linux64_pdpt_changed();
++	}
++#endif
++
+ 	PMAP_UNLOCK_EXCLUSIVE(map);
+ 
+ 	return KERN_SUCCESS;
+diff --git a/osfmk/x86_64/pmap_pcid.c b/osfmk/x86_64/pmap_pcid.c
+index a4a1a26..6eb5d34 100644
+--- a/osfmk/x86_64/pmap_pcid.c
++++ b/osfmk/x86_64/pmap_pcid.c
+@@ -447,7 +447,11 @@ pmap_tlbi_range(uint64_t startv, uint64_t endv, bool global, uint16_t pcid)
+ 				set_cr4(cr4 | CR4_PGE);
+ 			}
+ 		} else {
++#if defined(LINUX64)
++			linux64_flush_tlb();
++#else
+ 			set_cr3_raw(get_cr3_raw());
++#endif
+ 		}
+ 	}
+ 	__c11_atomic_thread_fence(__ATOMIC_SEQ_CST);
+diff --git a/pexpert/gen/kcformat.c b/pexpert/gen/kcformat.c
+index a8100f0..3e11b6d 100644
+--- a/pexpert/gen/kcformat.c
++++ b/pexpert/gen/kcformat.c
+@@ -202,6 +202,9 @@ PE_get_primary_kc_format(kc_format_t *type)
+ 			} else {
+ 				*type = KCFormatKCGEN;
+ 			}
++#elif defined(LINUX64)
++			/* hosted by xnu.ko: one Mach-O holds the kernel's __kalloc_type sections, and no kext is prelinked into it */
++			*type = KCFormatStatic;
+ #else
+ 			*type = KCFormatDynamic;
+ #endif

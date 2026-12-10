@@ -1,0 +1,173 @@
+diff --git a/osfmk/i386/i386_lock.s b/osfmk/i386/i386_lock.s
+index ac07269..3022019 100644
+--- a/osfmk/i386/i386_lock.s
++++ b/osfmk/i386/i386_lock.s
+@@ -62,16 +62,34 @@
+ #define LOAD_PTR_ARG1(x)	mov x, %rsi ;
+ #define CALL_PANIC()		xorb %al,%al ; call EXT(panic) ;
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: %gs is Linux's. This CPU's cpu_data is cpu_data_ptr[RDPID & 63] (osfmk/i386/cpu_data.h), found into
++ * %r10 (%r11 is scratch), which the macros below use and nothing else here does.
++ */
++#define LOAD_CPU_DATA					\
++	rdpid	%r10				;	\
++	andl	$63, %r10d			;	\
++	leaq	EXT(cpu_data_ptr)(%rip), %r11	;	\
++	movq	(%r11,%r10,8), %r10		;
++#define PERCPU(off)	off(%r10)
++#else
++#define LOAD_CPU_DATA
++#define PERCPU(off)	%gs:off
++#endif
++
+ #define PREEMPTION_DISABLE				\
+-	incl	%gs:CPU_PREEMPTION_LEVEL
++	LOAD_CPU_DATA					\
++	incl	PERCPU(CPU_PREEMPTION_LEVEL)
+ 
+ #define	PREEMPTION_LEVEL_DEBUG 1	
+ #if	PREEMPTION_LEVEL_DEBUG
+ #define	PREEMPTION_ENABLE				\
+-	decl	%gs:CPU_PREEMPTION_LEVEL	;	\
++	LOAD_CPU_DATA					\
++	decl	PERCPU(CPU_PREEMPTION_LEVEL)	;	\
+ 	js	17f				;	\
+ 	jnz	19f				;	\
+-	testl	$AST_URGENT,%gs:CPU_PENDING_AST	;	\
++	testl	$AST_URGENT,PERCPU(CPU_PENDING_AST)	;	\
+ 	jz	19f				;	\
+ 	PUSHF					;	\
+ 	testl	$EFL_IF, S_PC			;	\
+@@ -86,9 +104,10 @@
+ 19:
+ #else
+ #define	PREEMPTION_ENABLE				\
+-	decl	%gs:CPU_PREEMPTION_LEVEL	;	\
++	LOAD_CPU_DATA					\
++	decl	PERCPU(CPU_PREEMPTION_LEVEL)	;	\
+ 	jnz	19f				;	\
+-	testl	$AST_URGENT,%gs:CPU_PENDING_AST	;	\
++	testl	$AST_URGENT,PERCPU(CPU_PENDING_AST)	;	\
+ 	jz	19f				;	\
+ 	PUSHF					;	\
+ 	testl	$EFL_IF, S_PC			;	\
+@@ -151,7 +170,8 @@ LEAF_ENTRY(hw_lock_byte_unlock)
+ 
+ LEAF_ENTRY(preemption_underflow_panic)
+ 	FRAME
+-	incl	%gs:CPU_PREEMPTION_LEVEL
++	LOAD_CPU_DATA
++	incl	PERCPU(CPU_PREEMPTION_LEVEL)
+ 	ALIGN_STACK()
+ 	LOAD_STRING_ARG0(16f)
+ 	CALL_PANIC()
+diff --git a/osfmk/i386/pal_routines.c b/osfmk/i386/pal_routines.c
+index 226a721..e284690 100644
+--- a/osfmk/i386/pal_routines.c
++++ b/osfmk/i386/pal_routines.c
+@@ -71,6 +71,37 @@ uint64_t        pal_efi_saved_cr3;
+ 
+ 
+ /* Serial routines */
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: there is no UART of XNU's to drive (the ports are Linux's), so what XNU prints goes to the host, a line
++ * at a time (linux64_putc, osfmk/x86_64/linux64.c).
++ */
++extern void linux64_putc(char);
++
++int
++pal_serial_init(void)
++{
++	return 1;
++}
++
++void
++pal_serial_putc_nocr(char c)
++{
++	linux64_putc(c);
++}
++
++void
++pal_serial_putc(char c)
++{
++	linux64_putc(c);
++}
++
++int
++pal_serial_getc(void)
++{
++	return -1;
++}
++#else
+ int
+ pal_serial_init(void)
+ {
+@@ -97,6 +128,7 @@ pal_serial_getc(void)
+ {
+ 	return serial_getc();
+ }
++#endif
+ 
+ 
+ /* Generic routines */
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 56fcfe9..7d6b4c4 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -22,6 +22,8 @@
+ #include <pexpert/device_tree.h>
+ #include <pexpert/i386/boot.h>
+ #include <libsa/string.h>
++#include <i386/proc_reg.h>
++#include <i386/machine_routines.h>
+ 
+ unsigned long linux64_hook;			/* set by xnu.ko to its upcall before the entry runs */
+ unsigned long linux64_slide;			/* the slide xnu.ko applied (0: the kernel runs where it is linked) */
+@@ -99,6 +101,36 @@ say_kv(const char *key, unsigned long v)
+  * XNU's own per-CPU accessors on the boot CPU's static cpu_data (scdatas[0]), found by the CPU number and not by %gs.
+  * Preemption levels move, and a thread pointer set through the per-CPU data reads back through current_thread_fast().
+  */
++/*
++ * What XNU prints (pal_serial_putc under LINUX64) is collected here and handed to the host a line at a time. XNU's
++ * kprintf takes its own lock around the characters of one call, so lines of two CPUs do not mix.
++ */
++void
++linux64_putc(char c)
++{
++	static char line[256];
++	static unsigned n;
++
++	line[n++] = c;
++	if (c == '\n' || n == sizeof(line) - 1) {
++		line[n] = 0;
++		n = 0;
++		linux64_call2(LINUX64_CALL_KPRINTF, (unsigned long)line, 0);
++	}
++}
++
++extern void (*PE_kputc)(char);
++extern bool disable_serial_output;
++extern void pal_serial_putc(char);
++
++static void
++linux64_kprintf_check(void)
++{
++	PE_kputc = pal_serial_putc;
++	disable_serial_output = false;
++	kprintf("kprintf: XNU's own, %d %s 0x%llx\n", 42, "ok", 0x1122334455667788ULL);
++}
++
+ static void
+ linux64_percpu_check(void)
+ {
+@@ -165,6 +197,7 @@ linux64_x86_init(void *arg)
+ 	} else {
+ 		linux64_percpu_check();
+ 		linux64_platform_check((const struct linux64_x86_boot *)arg);
++		linux64_kprintf_check();
+ 	}
+ 	linux64_call2(LINUX64_CALL_HALT, 0, 0);
+ }

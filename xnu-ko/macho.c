@@ -86,11 +86,18 @@ int macho_load(struct xnu_image *img, const void *file, unsigned long size, unsi
 				return -ENOEXEC;
 			img->symtab = (const void *)l;
 		} else if (l->cmd == LC_UNIXTHREAD) {
-			/* flavor, count, then arm_thread_state64: x[29], fp, lr, sp, pc */
-			if (l->cmdsize < sizeof(struct lc) + (2 + 2 * 32) * sizeof(u32_t) + sizeof(u64_t))
-				return -ENOEXEC;
 			const u32_t *t = (const void *)(l + 1);
-			img->entry = *(const u64_t *)(t + 2 + 2 * 32);
+			if (mh->cputype == CPU_TYPE_X86_64) {
+				/* flavor, count, then x86_thread_state64: rax rbx rcx rdx rdi rsi rbp rsp r8-r15 (16), rip */
+				if (l->cmdsize < sizeof(struct lc) + 2 * sizeof(u32_t) + 17 * sizeof(u64_t) || t[0] != X86_THREAD_STATE64)
+					return -ENOEXEC;
+				img->entry = *(const u64_t *)(t + 2 + 2 * 16);
+			} else {
+				/* flavor, count, then arm_thread_state64: x[29], fp, lr, sp, pc */
+				if (l->cmdsize < sizeof(struct lc) + (2 + 2 * 32) * sizeof(u32_t) + sizeof(u64_t))
+					return -ENOEXEC;
+				img->entry = *(const u64_t *)(t + 2 + 2 * 32);
+			}
 		}
 	}
 	if (img->vmhigh <= img->vmlow)
@@ -149,6 +156,8 @@ int macho_load(struct xnu_image *img, const void *file, unsigned long size, unsi
 int macho_copy(struct xnu_image *img, void *dst)
 {
 	u64_t img_span = img->vmhigh - img->vmlow;
+	/* a segment's vmsize beyond its filesize is zero-fill (bss, common): the memory this is given is not zeroed */
+	x_memset(dst, 0, img_span);
 	FOR_EACH_LC(img, l) {
 		if (l->cmd != LC_SEGMENT_64) continue;
 		const struct seg64 *s = (const void *)l;
@@ -164,12 +173,17 @@ int macho_copy(struct xnu_image *img, void *dst)
 
 static inline u64_t sign(u64_t v, unsigned key, u64_t disc)
 {
+#if defined(__aarch64__)
 	switch (key) {
 	case 0: asm volatile(".arch_extension pauth\n\tpacia %0, %1" : "+r"(v) : "r"(disc)); break;
 	case 1: asm volatile(".arch_extension pauth\n\tpacib %0, %1" : "+r"(v) : "r"(disc)); break;
 	case 2: asm volatile(".arch_extension pauth\n\tpacda %0, %1" : "+r"(v) : "r"(disc)); break;
 	default: asm volatile(".arch_extension pauth\n\tpacdb %0, %1" : "+r"(v) : "r"(disc)); break;
 	}
+#else
+	(void)key;
+	(void)disc;	/* x86_64 Mach-O fixups carry no pointer authentication */
+#endif
 	return v;
 }
 

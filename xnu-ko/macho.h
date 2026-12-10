@@ -9,6 +9,8 @@ typedef unsigned long long u64_t;
 #define LC_SEGMENT_64 0x19
 #define LC_SYMTAB 0x2
 #define LC_UNIXTHREAD 0x5
+#define CPU_TYPE_X86_64 0x01000007
+#define X86_THREAD_STATE64 4	/* LC_UNIXTHREAD flavor of an x86_64 image */
 #define LC_FILESET_ENTRY 0x80000035
 #define MH_FILESET 12
 

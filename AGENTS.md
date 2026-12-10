@@ -25,6 +25,12 @@ it differs.
 - The host is any arm64 Linux with 4K pages, Linux at EL1 and hardware pointer authentication (`FEAT_PAuth`): `fki.ko`
   refuses a kernel at EL2 (VHE) or a CPU without PAC. Nothing here depends on one particular hypervisor or virtual
   machine monitor; a host-specific integration lives in that host's own project and meets xnulinux at `fki.h`.
+- The x86_64 port (`docs/x86_64-port.md`, `fki-ko/fki_x86_64.c`, `xnu-patches/x86_64/`, `xnu-ko/world_x86_64.S`) is
+  unfinished and the arm64 rules above hold for it except the host line. XNU shares Linux's CR3, GDT, IDT, TSS and `%gs`
+  there, so XNU code never loads them: `LINUX64_FORBID` in `proc_reg.h` ends the run naming the access, and each such
+  access is patched out under `LINUX64`, not worked around. `-DLINUX64=1` must reach assembly (`RC_NONARCH_CFLAGS`,
+  not `CFLAGS_EXTRA`). The `x86_64/` patches apply in numeric order to pristine XNU. Test a module in the VM
+  (`xnu-ko/test/x86world/run-vm.sh`, `fki-ko/test/x86probe/run.sh`), never by loading it on the machine you work on.
 
 ## Keeping `AGENTS.md` true
 

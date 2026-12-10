@@ -1,0 +1,94 @@
+diff --git a/iokit/IOKit/IOLib.h b/iokit/IOKit/IOLib.h
+index 6b9d740..94ff1e4 100644
+--- a/iokit/IOKit/IOLib.h
++++ b/iokit/IOKit/IOLib.h
+@@ -97,8 +97,7 @@ IOMallocArraySize(vm_size_t hdr_size, vm_size_t elem_size, vm_size_t elem_count)
+ }
+ 
+ #define IOKIT_TYPE_IS_COMPATIBLE_PTR(ptr, type) \
+-	(__builtin_xnu_types_compatible(os_get_pointee_type(ptr), type) ||   \
+-	    __builtin_xnu_types_compatible(os_get_pointee_type(ptr), void))  \
++	(1) /* no __builtin_xnu_types_compatible outside Apple's clang */ \
+ 
+ #define IOKIT_TYPE_ASSERT_COMPATIBLE_POINTER(ptr, type) \
+ 	_Static_assert(IOKIT_TYPE_IS_COMPATIBLE_PTR(ptr, type), \
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 75bbfc1..a72015d 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -181,6 +181,7 @@ osfmk/kern/sched_clutch.c	optional config_clutch
+ osfmk/kern/sched_common.c	standard
+ osfmk/kern/sched_dualq.c	standard
+ osfmk/kern/sched_prim.c		standard
++osfmk/kern/link_compat.c		standard
+ osfmk/kern/sched_rt.c       standard
+ osfmk/kern/sfi.c			standard
+ osfmk/kern/smr.c		standard
+diff --git a/osfmk/kern/kalloc.h b/osfmk/kern/kalloc.h
+index d491acc..d6c7725 100644
+--- a/osfmk/kern/kalloc.h
++++ b/osfmk/kern/kalloc.h
+@@ -859,7 +859,7 @@ __options_decl(kt_granule_t, uint32_t, {
+  * @param type          The type to analyze
+  */
+ #define KT_SUMMARY_GRANULES(type) \
+-	(__builtin_xnu_type_summary(type) & KT_SUMMARY_MASK_TYPE_BITS)
++	(KT_SUMMARY_MASK_DATA & KT_SUMMARY_MASK_TYPE_BITS) /* no __builtin_xnu_type_summary outside Apple's clang: every type is data */
+ 
+ /*!
+  * @macro KALLOC_TYPE_SIG_CHECK
+@@ -921,8 +921,7 @@ __options_decl(kt_granule_t, uint32_t, {
+  * @param type          the type which the pointer will be checked against.
+  */
+ #define KALLOC_TYPE_IS_COMPATIBLE_PTR(ptr, type)                         \
+-	(__builtin_xnu_types_compatible(os_get_pointee_type(ptr), type) ||   \
+-	    __builtin_xnu_types_compatible(os_get_pointee_type(ptr), void))  \
++	(1) /* no __builtin_xnu_types_compatible outside Apple's clang */ \
+ 
+ #define KALLOC_TYPE_ASSERT_COMPATIBLE_POINTER(ptr, type) \
+ 	_Static_assert(KALLOC_TYPE_IS_COMPATIBLE_PTR(ptr, type), \
+@@ -1648,7 +1647,7 @@ kt_size(vm_size_t s1, vm_size_t s2, vm_size_t c2)
+ #define KALLOC_TYPE_EMIT_SIG(sig_type, ...)                              \
+ 	(KALLOC_TYPE_CHECK(KT_SUMMARY_MASK_DATA, sig_type, ##__VA_ARGS__) || \
+ 	KALLOC_TYPE_VM_SIZE_CHECK(sig_type, ##__VA_ARGS__))?                 \
+-	"" : __builtin_xnu_type_signature(sig_type)
++	"" : "" /* no __builtin_xnu_type_signature outside Apple's clang */
+ 
+ /*
+  * Kalloc type flags are adjusted to indicate if the type is "data-only" or
+diff --git a/osfmk/kern/link_compat.c b/osfmk/kern/link_compat.c
+new file mode 100644
+index 0000000..6a652e5
+--- /dev/null
++++ b/osfmk/kern/link_compat.c
+@@ -0,0 +1,30 @@
++/*
++ * Symbols Apple's libclang_rt.cc_kext provides and a build with upstream LLVM does not have: the kernel links without it.
++ */
++#include <stddef.h>
++#include <stdint.h>
++
++/* static destructors of a kernel never run: the C++ runtime's atexit registration has nothing to register with */
++int
++__cxa_atexit(void (*func)(void *), void *arg, void *dso)
++{
++	(void)func; (void)arg; (void)dso;
++	return 0;
++}
++
++/* PGO data collection (OSKextGrabPgoData) is not built into this kernel: report an empty profile */
++uint64_t
++__llvm_profile_get_size_for_buffer_internal(const void *begin_data, const void *end_data,
++    const void *begin_counters, const void *end_counters, const void *begin_names, const void *end_names)
++{
++	(void)begin_data; (void)end_data; (void)begin_counters; (void)end_counters; (void)begin_names; (void)end_names;
++	return 0;
++}
++
++int
++__llvm_profile_write_buffer_internal(char *buffer, const void *begin_data, const void *end_data,
++    const void *begin_counters, const void *end_counters, const void *begin_names, const void *end_names)
++{
++	(void)buffer; (void)begin_data; (void)end_data; (void)begin_counters; (void)end_counters; (void)begin_names; (void)end_names;
++	return -1;
++}

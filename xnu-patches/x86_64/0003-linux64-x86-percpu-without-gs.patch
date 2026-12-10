@@ -1,0 +1,122 @@
+diff --git a/osfmk/i386/cpu_data.h b/osfmk/i386/cpu_data.h
+index b8ace9b..cb6f7a1 100644
+--- a/osfmk/i386/cpu_data.h
++++ b/osfmk/i386/cpu_data.h
+@@ -351,7 +351,25 @@ extern cpu_data_t *__single cpu_data_ptr[MAX_CPUS];
+ #error use a compiler that supports address spaces or __seg_gs
+ #endif
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko (the x86 LINUX64 machine layer): %gs is Linux's, so XNU's per-CPU data is found by CPU number. Linux
++ * keeps its CPU number in the low 12 bits of IA32_TSC_AUX (what the vDSO's getcpu reads), and RDPID reads that in one
++ * instruction. XNU's CPU n runs on Linux's CPU n (xnu.ko binds it there). The read is volatile: one hoisted over a
++ * context switch would name the wrong CPU.
++ */
++static inline cpu_data_t *
++linux64_cpu_data(void)
++{
++	unsigned long id;
++
++	__asm__ volatile (".byte 0xf3, 0x48, 0x0f, 0xc7, 0xf8" : "=a"(id));	/* rdpid %rax */
++	return cpu_data_ptr[id & (MAX_CPUS - 1)];
++}
++#define CPU_DATA()            linux64_cpu_data()
++#else
+ #define CPU_DATA()            ((cpu_data_t __seg_gs *)0UL)
++#endif
+ 
+ /*
+  * Everyone within the osfmk part of the kernel can use the fast
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index d80e0a1..a7e1e55 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -16,6 +16,8 @@
+  * %rdx, the answer in %rax, 0 to go on.
+  */
+ #include <linux64/linux64_abi.h>
++#include <mach/mach_types.h>
++#include <i386/cpu_data.h>
+ 
+ unsigned long linux64_hook;			/* set by xnu.ko to its upcall before the entry runs */
+ unsigned long linux64_slide;			/* the slide xnu.ko applied (0: the kernel runs where it is linked) */
+@@ -30,14 +32,75 @@ linux64_call2(enum linux64_call call, unsigned long a1, unsigned long a2)
+ 	return ((unsigned long (*)(unsigned long, unsigned long, unsigned long))linux64_hook)(call, a1, a2);
+ }
+ 
++static void
++say(const char *s)
++{
++	linux64_call2(LINUX64_CALL_KPRINTF, (unsigned long)s, 0);
++}
++
++/* "linux64: <key> 0x<value>\n": XNU's printf is not up yet */
++static void
++say_kv(const char *key, unsigned long v)
++{
++	char line[96];
++	unsigned n = 0;
++	const char *p = "linux64: ";
++
++	while (*p) {
++		line[n++] = *p++;
++	}
++	while (*key && n < sizeof(line) - 20) {
++		line[n++] = *key++;
++	}
++	line[n++] = ' '; line[n++] = '0'; line[n++] = 'x';
++	for (int i = 60; i >= 0; i -= 4) {
++		line[n++] = "0123456789abcdef"[(v >> i) & 15];
++	}
++	line[n++] = '\n'; line[n] = 0;
++	say(line);
++}
++
+ /*
+- * The entry xnu.ko runs, with interrupts and preemption off on a Linux stack. It touches no per-CPU data, so it needs
+- * nothing of the machine layer yet: it says it ran, and ends the run.
++ * XNU's own per-CPU accessors on the boot CPU's static cpu_data (scdatas[0]), found by the CPU number and not by %gs.
++ * Preemption levels move, and a thread pointer set through the per-CPU data reads back through current_thread_fast().
++ */
++static void
++linux64_percpu_check(void)
++{
++	cpu_data_t *cdp = CPU_DATA();
++	thread_t was = current_thread_fast();
++	int level_in, level_out;
++
++	say_kv("per-CPU data without %gs: cpu number", (unsigned long)get_cpu_number());
++	say_kv("cpu_this is this CPU's data", cdp == cdp->cpu_this && cdp == cpu_data_ptr[0]);
++	disable_preemption_internal();
++	level_in = get_preemption_level();
++	enable_preemption_no_check();
++	level_out = get_preemption_level();
++	say_kv("preemption level, disabled", (unsigned long)level_in);
++	say_kv("preemption level, enabled again", (unsigned long)level_out);
++	CPU_DATA()->cpu_active_thread = (thread_t)0x1234000;
++	/* current_thread_fast() is const: an earlier read stands for it. The volatile form is the one for after an update */
++	say_kv("current_thread() after setting it", (unsigned long)current_thread_volatile());
++	CPU_DATA()->cpu_active_thread = was;
++}
++
++/*
++ * The entry xnu.ko runs, with interrupts and preemption off on a Linux stack, on Linux's CPU 0. The machine layer does
++ * not exist yet beyond finding the per-CPU data: it checks that, and ends the run.
+  */
+ void
+ linux64_x86_init(void *boot_args)
+ {
++	unsigned eax, ebx, ecx, edx;
++
+ 	(void)boot_args;
+-	linux64_call2(LINUX64_CALL_KPRINTF, (unsigned long)"linux64: XNU x86_64 entered by xnu.ko\n", 0);
++	say("linux64: XNU x86_64 entered by xnu.ko\n");
++	__asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
++	if (!(ecx & (1u << 22))) {
++		say("linux64: this CPU has no RDPID: XNU's per-CPU data cannot be found\n");
++	} else {
++		linux64_percpu_check();
++	}
+ 	linux64_call2(LINUX64_CALL_HALT, 0, 0);
+ }
