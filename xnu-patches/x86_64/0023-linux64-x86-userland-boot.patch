@@ -1,0 +1,225 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index ebb4f0f..86cd5f7 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1647,6 +1647,15 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
++#if defined(LINUX64)
++	/* a hosted system has no crash reporter: a process that dies by a signal or an exit reason says so in the log */
++	if ((rv & 0x7f) != 0 || exit_reason != OS_REASON_NULL) {
++		kprintf("linux64: [%s] pid %d exits, status 0x%x%s, reason ns %u code 0x%llx\n", p->p_comm, proc_getpid(p), (unsigned)rv,
++		    (rv & 0x7f) != 0 ? " (signal)" : "", exit_reason != OS_REASON_NULL ? exit_reason->osr_namespace : 0,
++		    exit_reason != OS_REASON_NULL ? (unsigned long long)exit_reason->osr_code : 0ULL);
++	}
++#endif
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..d0a938c 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1250,6 +1250,13 @@ vfs_mountroot(void)
+ 
+ 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
+ 		mp->mnt_devvp = rootvp;
++#if defined(LINUX64) && defined(__x86_64__)
++		/*
++		 * The hosted system's disk is a file xnu.ko owns, and the x86 userland (PureDarwin's) has no mount_hfs or fsck to
++		 * remount the root read-write as a Mac's boot does: the root is mounted read-write from the start.
++		 */
++		mp->mnt_flag &= ~MNT_RDONLY;
++#endif
+ 
+ 		if (vfsp->vfc_mountroot) {
+ 			error = (*vfsp->vfc_mountroot)(mp, rootvp, ctx);
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+index f0f332c..e636c38 100644
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -79,6 +79,9 @@
+ #include <vm/vm_kern.h>
+ #include <vm/vm_fault.h>
+ #include <vm/vm_map_xnu.h>
++#if defined(LINUX64)
++#include <vm/vm_map_lock_internal.h>
++#endif
+ 
+ #include <kern/kern_types.h>
+ #include <kern/processor.h>
+@@ -1650,6 +1653,28 @@ i386_exception(
+ 	    exc, code, subcode);
+ 	codes[0] = code;                /* new exception interface */
+ 	codes[1] = subcode;
++#if defined(LINUX64)
++	/* a hosted system has no crash reporter: what a user thread is killed or signalled for (exc 1 is EXC_BAD_ACCESS) is in the log */
++	{
++		x86_saved_state64_t *ss = USER_REGS64(current_thread());
++		kprintf("linux64: exception %d code 0x%llx subcode 0x%llx, rip 0x%llx rsp 0x%llx\n", exc, (unsigned long long)code,
++		    (unsigned long long)subcode, ss ? (unsigned long long)ss->isf.rip : 0ULL, ss ? (unsigned long long)ss->isf.rsp : 0ULL);
++		if (exc == EXC_BAD_ACCESS) {
++			vm_map_t map = current_map();
++			vm_map_entry_t e = NULL;
++			vm_map_ilk_lock_shared(map);
++			bool in = vm_map_lookup_or_next(map, (vm_map_address_t)subcode, &e);
++			kprintf("linux64:   %s entry 0x%llx-0x%llx prot %d/%d wired %d\n", in ? "the" : "next", e ? (unsigned long long)e->vme_start : 0ULL,
++			    e ? (unsigned long long)e->vme_end : 0ULL, e ? (int)e->protection : -1, e ? (int)e->max_protection : -1,
++			    e ? (int)e->wired_count : -1);
++			in = vm_map_lookup_or_next(map, (vm_map_address_t)(ss ? ss->isf.rip : 0), &e);
++			kprintf("linux64:   rip in %s entry 0x%llx-0x%llx prot %d/%d offset 0x%llx\n", in ? "the" : "next", e ? (unsigned long long)e->vme_start : 0ULL,
++			    e ? (unsigned long long)e->vme_end : 0ULL, e ? (int)e->protection : -1, e ? (int)e->max_protection : -1,
++			    e ? (unsigned long long)VME_OFFSET(e) : 0ULL);
++			vm_map_ilk_unlock_shared(map);
++		}
++	}
++#endif
+ 	exception_triage(exc, codes, 2);
+ 	/*NOTREACHED*/
+ }
+diff --git a/osfmk/x86_64/copyio.c b/osfmk/x86_64/copyio.c
+index 9db2245..8fe6918 100644
+--- a/osfmk/x86_64/copyio.c
++++ b/osfmk/x86_64/copyio.c
+@@ -110,6 +110,33 @@ extern int linux64_pa_usable(uint64_t pa);
+  * walking XNU's user page tables under PMAP_LOCK_SHARED and reading/writing the mapped physical page through
+  * the physmap window, faulting missing or under-permission pages on demand via vm_fault().
+  */
++/*
++ * XNU's own callers copy in with preemption disabled so that a fault fails instead of sleeping (kevent's workloop update
++ * retries on EFAULT), and a contended pmap lock must then fail the same way: the spin variant waits in a path that panics
++ * under disabled preemption. The try variant neither waits nor touches the preemption level, so it pairs with a plain unlock.
++ */
++static boolean_t
++linux64_pmap_lock_shared(pmap_t pmap, boolean_t *try_locked)
++{
++	if (get_preemption_level() == 0) {
++		PMAP_LOCK_SHARED(pmap);
++		*try_locked = FALSE;
++		return TRUE;
++	}
++	*try_locked = TRUE;
++	return lck_rw_try_lock_shared(&pmap->pmap_rwl);
++}
++
++static void
++linux64_pmap_unlock_shared(pmap_t pmap, boolean_t try_locked)
++{
++	if (try_locked) {
++		lck_rw_unlock_shared(&pmap->pmap_rwl);
++	} else {
++		PMAP_UNLOCK_SHARED(pmap);
++	}
++}
++
+ static int
+ linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
+     user_addr_t user_addr, char *kernel_addr, vm_size_t nbytes, vm_size_t *lencopied)
+@@ -122,15 +149,18 @@ linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
+ 	vm_size_t rem = nbytes;
+ 	vm_size_t copied = 0;
+ 	boolean_t faulted = FALSE;
++	boolean_t try_locked = FALSE;
+ 
+ 	for (;;) {
+-		PMAP_LOCK_SHARED(pmap);
++		if (!linux64_pmap_lock_shared(pmap, &try_locked)) {
++			return EFAULT;
++		}
+ 		pt_entry_t *ptep = pmap_pte(pmap, trunc_page(uaddr));
+ 		pt_entry_t pte = ptep ? *ptep : 0;
+ 
+ 		if (!ptep || ((pte & (INTEL_PTE_VALID | INTEL_PTE_USER)) != (INTEL_PTE_VALID | INTEL_PTE_USER)) ||
+ 		    (write && !(pte & INTEL_PTE_WRITE))) {
+-			PMAP_UNLOCK_SHARED(pmap);
++			linux64_pmap_unlock_shared(pmap, try_locked);
+ 			if (faulted || get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
+ 				return EFAULT;
+ 			}
+@@ -156,7 +186,7 @@ linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
+ 		}
+ 
+ 		if (!linux64_pa_usable(pa) || pa > (UINT64_MAX - physmap_base) || (pa + physmap_base) >= physmap_max) {
+-			PMAP_UNLOCK_SHARED(pmap);
++			linux64_pmap_unlock_shared(pmap, try_locked);
+ 			return EFAULT;
+ 		}
+ 
+@@ -170,19 +200,19 @@ linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
+ 		switch (copy_type) {
+ 		case COPYINATOMIC32:
+ 			*(uint32_t *)(uintptr_t)kernel_addr = __atomic_load_n((const uint32_t *)up, __ATOMIC_RELAXED);
+-			PMAP_UNLOCK_SHARED(pmap);
++			linux64_pmap_unlock_shared(pmap, try_locked);
+ 			return 0;
+ 		case COPYINATOMIC64:
+ 			*(uint64_t *)(uintptr_t)kernel_addr = __atomic_load_n((const uint64_t *)up, __ATOMIC_RELAXED);
+-			PMAP_UNLOCK_SHARED(pmap);
++			linux64_pmap_unlock_shared(pmap, try_locked);
+ 			return 0;
+ 		case COPYOUTATOMIC32:
+ 			__atomic_store_n((uint32_t *)up, *(const uint32_t *)(const void *)kernel_addr, __ATOMIC_RELAXED);
+-			PMAP_UNLOCK_SHARED(pmap);
++			linux64_pmap_unlock_shared(pmap, try_locked);
+ 			return 0;
+ 		case COPYOUTATOMIC64:
+ 			__atomic_store_n((uint64_t *)up, *(const uint64_t *)(const void *)kernel_addr, __ATOMIC_RELAXED);
+-			PMAP_UNLOCK_SHARED(pmap);
++			linux64_pmap_unlock_shared(pmap, try_locked);
+ 			return 0;
+ 		case COPYINSTR: {
+ 			vm_size_t chunk = MIN(rem, (vm_size_t)avail);
+@@ -192,11 +222,11 @@ linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
+ 				kcur[copied + i] = c;
+ 				if (c == '\0') {
+ 					*lencopied = copied + i + 1;
+-					PMAP_UNLOCK_SHARED(pmap);
++					linux64_pmap_unlock_shared(pmap, try_locked);
+ 					return 0;
+ 				}
+ 			}
+-			PMAP_UNLOCK_SHARED(pmap);
++			linux64_pmap_unlock_shared(pmap, try_locked);
+ 			copied += chunk;
+ 			uaddr += chunk;
+ 			rem -= chunk;
+@@ -214,7 +244,7 @@ linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
+ 			} else {
+ 				bcopy(up, kcur, chunk);
+ 			}
+-			PMAP_UNLOCK_SHARED(pmap);
++			linux64_pmap_unlock_shared(pmap, try_locked);
+ 			kcur += chunk;
+ 			uaddr += chunk;
+ 			rem -= chunk;
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index e925e03..7b7ebf1 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -417,6 +417,7 @@ linux64_pdpt_changed(void)
+ void linux64_user_pml4_sync(pml4_entry_t *pml4);
+ __attribute__((noreturn)) void linux64_halt(boolean_t reboot);
+ static uint32_t linux64_user_traps_logged;
++static uint32_t linux64_user_exceptions_logged;
+ 
+ __attribute__((noreturn)) void linux64_user_return(void);
+ 
+@@ -573,9 +574,13 @@ enter_user:
+ 		 * User-side faults and exceptions in the log, at least the first ones: when a userland dies at startup this pc and
+ 		 * address are the only trace there is (the hosted system has no debugger).
+ 		 */
+-		if (__improbable((req.stop_kind == LINUX64_STOP_PAGEFAULT || req.stop_kind == LINUX64_STOP_EXCEPTION) &&
+-		    linux64_user_traps_logged < 64)) {
+-			linux64_user_traps_logged++;
++		if (__improbable(req.stop_kind == LINUX64_STOP_EXCEPTION ? linux64_user_exceptions_logged < 256 :
++		    (req.stop_kind == LINUX64_STOP_PAGEFAULT && linux64_user_traps_logged < 64))) {
++			if (req.stop_kind == LINUX64_STOP_EXCEPTION) {
++				linux64_user_exceptions_logged++;
++			} else {
++				linux64_user_traps_logged++;
++			}
+ 			kprintf("linux64: user %s, trap %u, err 0x%llx, cr2 0x%llx, rip 0x%llx, rsp 0x%llx, rbp 0x%llx\n",
+ 			    req.stop_kind == LINUX64_STOP_PAGEFAULT ? "page fault" : "exception",
+ 			    (unsigned)(req.stop_kind == LINUX64_STOP_PAGEFAULT ? T_PAGE_FAULT : req.trapno),

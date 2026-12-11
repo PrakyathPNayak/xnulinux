@@ -926,7 +926,12 @@ int fki_x86_user_run(fki_u64 cr3, struct fki_x86_user_regs *regs, struct fki_x86
 	ctx.user_sfmask = X86_EFLAGS_TF | X86_EFLAGS_DF | X86_EFLAGS_IF |
 			  X86_EFLAGS_IOPL | X86_EFLAGS_AC | X86_EFLAGS_NT;
 	store_idt((struct desc_ptr *)&ctx.host_idt);
-	ctx.user_idt.limit = sizeof(fki_user_idt) - 1;
+	/*
+	 * Darwin's userland finds its CPU with SIDT: XNU sets each CPU's IDT limit to 0x1000 + cpu number and libsystem's
+	 * _os_cpu_number() masks it with 0xfff (libdispatch indexes its continuation heap with it, so a limit of 0xfff names
+	 * CPU 4095 and faults). Vectors stop at 255, so the larger limit changes nothing for the hardware.
+	 */
+	ctx.user_idt.limit = 0x1000 + raw_smp_processor_id();
 	ctx.user_idt.base = (u64)(unsigned long)fki_user_idt;
 	ctx.idt_table_va = (u64)(unsigned long)p_idt_table;
 

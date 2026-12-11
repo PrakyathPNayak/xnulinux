@@ -262,13 +262,23 @@ pointer moved off `TPIDR_EL1`, the host installs XNU's kernel entries into Linux
   unchanged, `scripts/mk-puredarwin-disk.sh` writes that root onto a journaled HFS+ disk, and `run-vm.sh` takes the disk
   with `DISK=` (and `RUN_SECONDS=`, since a real system never returns from `insmod`; the run is judged by what the guest
   did). In the VM the kernel mounts it (`hfs: mounted PureDarwin`), starts `/sbin/launchd`, which prints
-  `launchd[1] has started up`, and `launchd` spawns `launchctl`, which dies with `Bad system call: 12` (SIGSYS, an
-  unimplemented syscall). That is the next wall; with it, PureDarwin's own boot continues.
+  `launchd[1] has started up`, and `launchd` spawns its daemons and `pd-console-login`, which execs `/bin/zsh`.
 - What a hosted macOS userland needed of the machine state, found on the way to `launchd`: **CR4.UMIP must be clear for
   the run**. `libSystem`'s malloc finds the CPU with `sidt` (`__malloc_cpu_number` reads the IDT base), and `SIDT` at CPL 3
   raises #GP when UMIP is set, which Linux sets. `fki_x86_user_run()` clears UMIP with a raw `mov %cr4` (Linux's
   `cr4_pinned_bits` would put it back) and restores Linux's CR4 when the run stops; without it `launchd` dies at that
   instruction, as a user #GP in the log shows. Booting the guest with `clearcpuid=umip` was how this was pinned down.
+- `0023` and the SIDT limit, found on the way from `launchd` to a login shell:
+  - Darwin's userland reads its CPU number from the IDT limit (`_os_cpu_number()` is `sidt` masked with `0xfff`, XNU
+    sets each CPU's limit to `0x1000 + cpu`). libdispatch indexes its continuation heap with it, so Linux's `0xfff` meant
+    CPU 4095 and `notifyd` and `configd` died with EXC_BAD_ACCESS. `fki_x86_user_run()` gives the user-mode IDTR that
+    limit (vectors stop at 255, so the hardware does not care).
+  - `copyio` takes the pmap lock shared, and XNU's workloop update copies in with preemption disabled so that a fault
+    fails; the spin lock's slow path panics there. With preemption off it now try-locks and returns EFAULT, which
+    `kevent` retries.
+  - The root is mounted read-write from the start: PureDarwin's x86 root has no `mount_hfs` or `fsck` to remount it.
+  - The log names what kills a process: `linux64: [comm] pid N exits, status .. (signal), reason ns .. code ..`, and
+    `linux64: exception N code .. subcode ..` with the map entries at the address and the pc.
 - `0020`: user traps in the log, and an early-PT release that can be empty. A userland that dies leaves its pc, address
   and registers in the log (`linux64: user page fault|exception, trap .., err .., cr2 .., rip .., rsp .., rbp ..`, the
   first 64), which is the only trace a hosted system has of one. Separately, `Idle_PTs_release()` hands back nothing when
